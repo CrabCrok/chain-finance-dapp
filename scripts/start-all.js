@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 一键启动：本地链 → 部署合约 → 播种演示数据 → 聚合服务 → 打开浏览器
+ * 一键启动：本地链 → 部署合约 → 播种演示数据 → 聚合服务 → 终端区块观察器 → 打开浏览器
  *
  * 用法：
  *   npm run start               完整流程
@@ -249,6 +249,10 @@ async function main() {
   console.log(`  提示       页面右上角可连接 MetaMask；未安装钱包时自动进入只读模式`);
   console.log(`            按 Ctrl+C 结束本次启动的全部进程`);
   line();
+
+  log("启动终端区块观察器：新区块会实时打印在下方…");
+  spawnChild("node", ["scripts/watch-chain.js", "--tail=3"]);
+  await sleep(300);
 
   openBrowser(`http://127.0.0.1:${port}`);
 }

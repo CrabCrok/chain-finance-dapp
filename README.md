@@ -113,12 +113,13 @@ npm run start
 ## 六、命令
 
 ```bash
-npm run start          # 一键：建链 → 部署 → 播种 → 起服务
+npm run start          # 一键：建链 → 部署 → 播种 → 起服务 → 终端区块观察器
 npm test               # 43 项合约测试（成员 / 结算币 / 确权 / 流转 / 贴现 / 结算 / 违约 / 治理 / 全链路）
 npm run demo           # 完整业务场景（35 项断言，需空链）
 npm run reconcile      # 日终试算平衡（11 项恒等式，失败退出码 2）
 npm run adversarial    # 对抗演示：中心化篡改 vs 链上拦截
 npm run bench          # 延迟基准：读 / 写 / 索引三段
+npm run watch          # 终端区块观察器：实时打印新区块（随 npm run start 自动启动）
 npm run test:api       # 接口回归（10 项）
 npm run test:smoke     # 浏览器冒烟（8 页截图 + console 报错检查）
 ```
@@ -149,6 +150,7 @@ npm run test:smoke     # 浏览器冒烟（8 页截图 + console 报错检查）
 ├─ scripts/
 │  ├─ deploy.js / seed.js / demo-scene.js
 │  ├─ reconcile.js / adversarial.js / bench.js
+│  ├─ watch-chain.js          终端区块观察器（实时打印新区块）
 │  ├─ start-all.js / api-test.js / smoke-test.js
 │  └─ export-abi.js
 ├─ server/                   聚合服务（索引 / 日报 / 通知 / SSE / API）

@@ -39,7 +39,7 @@ if not exist "node_modules\hardhat" (
   )
 )
 
-echo 正在启动：本地链 8545 → 部署 4 个合约 → 播种 7 张凭证 → 聚合服务 8787
+echo 正在启动：本地链 8545 → 部署 4 个合约 → 播种 7 张凭证 → 聚合服务 8787 → 终端区块观察器
 echo 启动完成后浏览器会自动打开；关闭本窗口即停止整个系统。
 echo.
 call npm run start
