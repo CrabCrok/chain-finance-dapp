@@ -134,6 +134,39 @@
 
       <section class="g-section">
         <div class="g-sec-head">
+          <span class="g-kicker">WATCHER</span>
+          <h2>终端区块观察器与区块高度</h2>
+          <p>启动后，黑色终端窗口会实时打印每个新区块，并把交易解码成「谁 · 做了什么 · 细节」。看懂区块号，才能看懂这条链从哪里来。</p>
+        </div>
+        <ol class="g-steps">
+          <li><div class="g-step-title">观察器输出什么</div>区块高度、区块哈希、父区块哈希、出块时间、交易数、Gas 消耗、交易哈希；每笔交易下方还有一行解码，例如「核心企业 · 浙禾制造 · 确权应收 20,000 CCY → 一级供应商 · 恒达材料（到期 2027-03-21）」。</li>
+          <li><div class="g-step-title">为什么当前区块不是 #1</div>链从 <code>#0</code> 创世块开始；部署 4 个合约、给 11 个账户开户、铸造 CCY、播种 7 张凭证这些初始化交易，在观察器启动之前就已经各占一个区块，所以服务就绪时链高通常已经在 <code>#43</code> 左右。</li>
+          <li><div class="g-step-title">为什么观察器最先打印 #41</div>观察器默认以 <code>--tail=3</code> 启动，只回看最近 3 个区块（43 − 3 + 1 = 41）。之后每做一笔确权、拆分、贴现或结算，就会从 <code>#44</code> 往后实时滚动。链上只有「从 0 开始递增」的高度，没有「从 1 开始」的说法。</li>
+          <li><div class="g-step-title">想从创世块看整条链</div>在项目目录执行 <code>npm run watch -- --tail=44</code>，会把 <code>#0</code> 到最新块完整回放一遍；<code>--tail=0</code> 只看之后的新块，<code>--tail=1</code> 只看最新一个块。</li>
+        </ol>
+        <div class="g-table-wrap">
+          <table class="g-table">
+            <thead>
+              <tr><th>区块</th><th>内容</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>#0</code></td><td>创世块（链的起点，0 笔交易）</td></tr>
+              <tr><td><code>#1–#4</code></td><td>部署 4 个合约：成员名册、结算币、治理、应收账款枢纽</td></tr>
+              <tr><td><code>#5–#15</code></td><td>名册开户：11 个演示账户逐个开立</td></tr>
+              <tr><td><code>#16–#30</code></td><td>铸造结算币 CCY、给各账户拨付演示资金</td></tr>
+              <tr><td><code>#31–#39</code></td><td>播种 7 张应收凭证：确权、拆分、贴现</td></tr>
+              <tr><td><code>#40</code></td><td>空块：<code>evm_increaseTime</code> 推进时间后出的块</td></tr>
+              <tr><td><code>#41</code></td><td>到期结算 1 张凭证</td></tr>
+              <tr><td><code>#42</code></td><td>空块：再推进时间，模拟逾期</td></tr>
+              <tr><td><code>#43</code></td><td>逾期违约结算（保证金赔付）</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="g-expect">预期：重启后链高回到 #43 左右；此后每笔交易让高度 +1。出块时间显示 12-31 是正常的，因为播种脚本用 <code>evm_increaseTime</code> 把链上时间推进了 10 天来演示到期与违约，不是系统时间错了。</div>
+      </section>
+
+      <section class="g-section">
+        <div class="g-sec-head">
           <span class="g-kicker">FAQ</span>
           <h2>常见问题</h2>
         </div>
@@ -159,6 +192,10 @@
             <p>核心企业、供应商、银行三方互不信任：核心企业不会把全部应付数据交给某一家银行，银行之间也不共享客户，平台运营方可能伪造贸易背景或重复登记。链上凭证编号唯一、持有人和每一手转让都留痕，任何一方不能单方面改写——这是重复融资和确权纠纷在技术上被排除的前提。</p>
           </details>
           <details>
+            <summary>为什么当前区块和区块高度不是从 1 开始的？</summary>
+            <p>链从 <code>#0</code> 创世块开始。部署 4 个合约（#1–#4）、给 11 个账户开户（#5–#15）、铸造 CCY 与播种 7 张凭证（#16–#43）已经占掉了前面的区块，观察器是这些做完之后才启动的，所以它看到的是 <code>#43</code> 左右的高度。观察器默认只回看最近 3 个块，于是最先打印的是 <code>#41</code>。想看整条链可执行 <code>npm run watch -- --tail=44</code>，详见「终端区块观察器与区块高度」一节。</p>
+          </details>
+          <details>
             <summary>怎么重置演示数据？</summary>
             <p>本地链是内存链，重启即清空。关闭启动窗口后重新双击桌面启动器，或执行 <code>npm run start</code>，会自动重新部署、播种并启动服务。</p>
           </details>
@@ -176,6 +213,7 @@
           <p><code>npm run reconcile</code> 日终试算平衡（11 项恒等式）</p>
           <p><code>npm run adversarial</code> 对抗演示（中心化篡改 vs 链上拦截）</p>
           <p><code>npm run bench</code> 延迟基准（读 / 写 / 索引三段）</p>
+          <p><code>npm run watch -- --tail=44</code> 终端区块观察器（从创世块回放整条链）</p>
         </div>
       </section>
     </main>
