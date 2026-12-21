@@ -1,0 +1,28 @@
+{
+  "name": "chain-finance-receivable-dapp",
+  "version": "1.0.0",
+  "private": true,
+  "description": "链易融 DApp —— 多级应收账款确权与流转（供应链金融）联盟链演示系统",
+  "scripts": {
+    "compile": "hardhat compile",
+    "test": "hardhat test",
+    "test:api": "node scripts/api-test.js",
+    "test:smoke": "node scripts/smoke-test.js",
+    "chain": "hardhat node",
+    "deploy": "hardhat run scripts/deploy.js --network localhost",
+    "seed": "hardhat run scripts/seed.js --network localhost",
+    "demo": "hardhat run scripts/demo-scene.js --network localhost",
+    "reconcile": "node scripts/reconcile.js",
+    "adversarial": "node scripts/adversarial.js",
+    "bench": "node scripts/bench.js",
+    "web": "node server/server.js",
+    "start": "node scripts/start-all.js"
+  },
+  "devDependencies": {
+    "@nomicfoundation/hardhat-chai-matchers": "^2.1.2",
+    "@nomicfoundation/hardhat-ethers": "^3.0.8",
+    "chai": "^4.5.0",
+    "ethers": "^6.13.4",
+    "hardhat": "^2.22.17"
+  }
+}

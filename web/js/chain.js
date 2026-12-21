@@ -1,0 +1,421 @@
+/**
+ * 真链适配层：MetaMask（EIP-1193） + ethers v6。
+ * 两种模式：
+ *   chain    —— 已连接钱包，写入走真实交易
+ *   readonly —— 没有钱包，浏览聚合服务快照
+ *
+ * 性能设计：
+ *   - 读路径（余额、身份、治理提案、贴现试算）直连本地 RPC，不经过 MetaMask，
+ *     页面每 5 秒的定时刷新不会占用钱包后台，点击「确认」时弹窗更快；
+ *   - 写路径不走 ethers 的 JsonRpcSigner（它会先查块高、串行估算、确认后每 4 秒才轮询回执），
+ *     改为 eth_estimateGas + eth_sendTransaction 两个 RPC，回执用 150ms 轮询；
+ *   - 打开操作弹窗时预热一次钱包后台（eth_chainId），避免点击确认时才唤醒扩展。
+ */
+(function () {
+  const util = window.APP_UTIL;
+  const HUB_ABI = window.RECEIVABLE_HUB_ABI;
+  const TOKEN_ABI = window.CHAIN_YUAN_ABI;
+  const REGISTRY_ABI = window.ACCESS_REGISTRY_ABI;
+  const GOVERNOR_ABI = window.GOVERNOR_ABI;
+
+  /** 从钱包 / ethers 的各种嵌套错误里找出 revert 数据（0x 开头） */
+  function extractRevertData(error) {
+    const queue = [error];
+    const seen = new Set();
+    while (queue.length) {
+      const current = queue.shift();
+      if (!current) continue;
+      if (typeof current === "string") {
+        if (current.startsWith("0x") && current.length >= 10) return current;
+        continue;
+      }
+      if (typeof current !== "object" || seen.has(current)) continue;
+      seen.add(current);
+      if (typeof current.data === "string" && current.data.startsWith("0x") && current.data.length >= 10) {
+        return current.data;
+      }
+      for (const key of ["data", "error", "info", "cause", "originalError"]) {
+        if (current[key]) queue.push(current[key]);
+      }
+    }
+    return null;
+  }
+
+  function decodeError(error, contracts) {
+    if (error && (error.code === 4001 || /user rejected|用户拒绝|denied/i.test(String(error.message || "")))) {
+      return "已取消交易";
+    }
+    const data = extractRevertData(error);
+    if (data) {
+      for (const contract of contracts) {
+        if (!contract || !contract.interface) continue;
+        try {
+          const parsed = contract.interface.parseError(data);
+          if (parsed) return parsed.name;
+        } catch {
+          // 继续尝试下一个合约
+        }
+      }
+    }
+    return (error && (error.shortMessage || error.reason || error.message)) || "交易失败";
+  }
+
+  const Chain = {
+    mode: "readonly",
+    deployment: window.CHAINHUB_DEPLOYMENT || null,
+    readProvider: null,
+    account: null,
+    chainId: null,
+    hub: null,
+    token: null,
+    registry: null,
+    governor: null,
+    member: null,
+    balance: 0,
+
+    hasWallet() {
+      return typeof window.ethereum !== "undefined" && Boolean(window.ethereum);
+    },
+
+    hasDeployment() {
+      return Boolean(this.deployment && this.deployment.contracts && this.deployment.contracts.hub);
+    },
+
+    async ensureNetwork() {
+      const target = Number((this.deployment && this.deployment.chainId) || window.APP_CONFIG.demoNetwork.chainId);
+      const targetHex = `0x${target.toString(16)}`;
+      const current = Number(await window.ethereum.request({ method: "eth_chainId" }));
+      if (current === target) return;
+      try {
+        await window.ethereum.request({ method: "wallet_switchEthereumChain", params: [{ chainId: targetHex }] });
+      } catch (error) {
+        if (error && (error.code === 4902 || error.code === -32603)) {
+          await window.ethereum.request({
+            method: "wallet_addEthereumChain",
+            params: [
+              {
+                chainId: targetHex,
+                chainName: window.APP_CONFIG.demoNetwork.name,
+                nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
+                rpcUrls: [this.deployment.rpcUrl || window.APP_CONFIG.demoNetwork.rpcUrl],
+              },
+            ],
+          });
+        } else {
+          throw new Error("请在钱包中切换到本地链（chainId 31337）后重试");
+        }
+      }
+    },
+
+    async connect() {
+      if (!this.hasWallet()) {
+        throw new Error("未检测到浏览器钱包。请安装 MetaMask，或继续使用只读模式浏览。");
+      }
+      if (!this.hasDeployment()) {
+        throw new Error("未找到合约部署信息，请先运行 npm run start 部署合约。");
+      }
+      await this.ensureNetwork();
+      const accounts = await window.ethereum.request({ method: "eth_requestAccounts" });
+      this.account = accounts && accounts[0];
+      if (!this.account) throw new Error("钱包没有返回可用账户");
+      this.chainId = Number(await window.ethereum.request({ method: "eth_chainId" }));
+
+      // 读路径直连本地 RPC：不经过 MetaMask，定时刷新不占用钱包后台
+      const rpcUrl = this.deployment.rpcUrl || window.APP_CONFIG.demoNetwork.rpcUrl;
+      const chainId = Number(this.deployment.chainId || window.APP_CONFIG.demoNetwork.chainId);
+      this.readProvider = new ethers.JsonRpcProvider(rpcUrl, chainId, { staticNetwork: true });
+      const c = this.deployment.contracts;
+      this.hub = new ethers.Contract(c.hub, HUB_ABI, this.readProvider);
+      this.token = new ethers.Contract(c.token, TOKEN_ABI, this.readProvider);
+      this.registry = new ethers.Contract(c.registry, REGISTRY_ABI, this.readProvider);
+      this.governor = new ethers.Contract(c.governor, GOVERNOR_ABI, this.readProvider);
+      this.mode = "chain";
+
+      this.bindWalletEvents();
+      await this.refreshAccount();
+      return { account: this.account, chainId: this.chainId };
+    },
+
+    bindWalletEvents() {
+      if (!window.ethereum || !window.ethereum.on || this._bound) return;
+      this._bound = true;
+      window.ethereum.on("accountsChanged", async (accounts) => {
+        this.account = accounts && accounts[0] ? accounts[0] : null;
+        this.mode = this.account ? "chain" : "readonly";
+        if (this.account) {
+          try {
+            await this.refreshAccount();
+          } catch {
+            // 忽略
+          }
+        } else {
+          this.member = null;
+          this.balance = 0;
+        }
+        if (this.onAccountChange) this.onAccountChange(this.account);
+      });
+      window.ethereum.on("chainChanged", () => {
+        window.location.reload();
+      });
+    },
+
+    async refreshAccount() {
+      if (!this.registry || !this.token || !this.account) return;
+      const member = await this.registry.memberOf(this.account);
+      this.member = {
+        role: Number(member[0]),
+        kyc: member[1],
+        frozen: member[2],
+        openedAt: Number(member[3]) * 1000,
+      };
+      this.balance = Number(ethers.formatEther(await this.token.balanceOf(this.account)));
+    },
+
+    /**
+     * 写交易：直接走 MetaMask 的两个 RPC。
+     *   1) eth_estimateGas 预检（能解析出合约自定义错误名，避免签一笔注定失败的交易）；
+     *   2) eth_sendTransaction 弹出钱包确认（带上 gas，MetaMask 不必再自己估算）。
+     * 回执按 150ms 轮询，本地链出块即时，通常第一次就能拿到。
+     */
+    async sendTx(contractKey, method, args) {
+      if (!this.hasWallet() || !this.account) throw new Error("请先连接钱包");
+      const contract = this[contractKey];
+      const to = this.deployment.contracts[contractKey];
+      if (!contract || !to) throw new Error("合约尚未部署，请刷新页面重试");
+      const data = contract.interface.encodeFunctionData(method, args);
+      const tx = { from: this.account, to, data };
+      const contracts = [this.hub, this.token, this.registry, this.governor];
+
+      try {
+        const estimateHex = await window.ethereum.request({ method: "eth_estimateGas", params: [tx] });
+        tx.gas = `0x${((BigInt(estimateHex) * 12n) / 10n).toString(16)}`;
+      } catch (error) {
+        throw new Error(decodeError(error, contracts));
+      }
+
+      let hash;
+      try {
+        hash = await window.ethereum.request({ method: "eth_sendTransaction", params: [tx] });
+      } catch (error) {
+        throw new Error(decodeError(error, contracts));
+      }
+
+      for (let i = 0; i < 160; i++) {
+        const receipt = await window.ethereum.request({ method: "eth_getTransactionReceipt", params: [hash] });
+        if (receipt) {
+          if (receipt.status === "0x0") throw new Error("交易已上链但执行失败（revert）");
+          return receipt;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 150));
+      }
+      throw new Error("等待交易回执超时，请刷新页面查看");
+    },
+
+    /** 预热钱包后台：打开弹窗时顺手调用，避免点击「确认」时才唤醒扩展 */
+    warmup() {
+      if (this.hasWallet()) {
+        window.ethereum.request({ method: "eth_chainId" }).catch(() => {});
+      }
+    },
+
+    // ------------------------------------------------------------ 写操作
+    confirmReceivable(supplier, amountCcy, maturityMs, tradeHash) {
+      const hash = ethers.id(tradeHash || `trade-${Date.now()}`);
+      const maturity = BigInt(Math.floor(Number(maturityMs) / 1000));
+      return this.sendTx("hub", "confirmReceivable", [
+        supplier,
+        ethers.parseEther(String(amountCcy)),
+        maturity,
+        hash,
+      ]);
+    },
+    transferVoucher(voucherId, to, amountCcy) {
+      return this.sendTx("hub", "transferVoucher", [voucherId, to, ethers.parseEther(String(amountCcy))]);
+    },
+    discountVoucher(voucherId, amountCcy) {
+      return this.sendTx("hub", "discountVoucher", [voucherId, ethers.parseEther(String(amountCcy))]);
+    },
+    settleVoucher(voucherId) {
+      return this.sendTx("hub", "settleVoucher", [voucherId]);
+    },
+    openAccount(address, role, kyc) {
+      return this.sendTx("registry", "openAccount", [address, role, kyc]);
+    },
+    setKyc(address, kyc) {
+      return this.sendTx("registry", "setKyc", [address, kyc]);
+    },
+    freeze(address) {
+      return this.sendTx("registry", "freeze", [address]);
+    },
+    unfreeze(address) {
+      return this.sendTx("registry", "unfreeze", [address]);
+    },
+    approve(proposalId) {
+      return this.sendTx("governor", "approve", [proposalId]);
+    },
+    execute(proposalId) {
+      return this.sendTx("governor", "execute", [proposalId]);
+    },
+    proposeSetRate(core, rateBps) {
+      const data = this.hub.interface.encodeFunctionData("setDiscountRate", [core, Number(rateBps)]);
+      return this.sendTx("governor", "propose", [this.deployment.contracts.hub, 0, data]);
+    },
+    proposeSetParams(guaranteeBps, graceDays, maxTenorDays) {
+      const data = this.hub.interface.encodeFunctionData("setParams", [
+        Number(guaranteeBps),
+        Number(graceDays) * 86400,
+        Number(maxTenorDays) * 86400,
+      ]);
+      return this.sendTx("governor", "propose", [this.deployment.contracts.hub, 0, data]);
+    },
+    proposeSetLimit(core, limitCcy) {
+      const data = this.hub.interface.encodeFunctionData("setCreditLimit", [core, ethers.parseEther(String(limitCcy))]);
+      return this.sendTx("governor", "propose", [this.deployment.contracts.hub, 0, data]);
+    },
+
+    async previewDiscount(core, amountCcy, maturityMs) {
+      if (!this.hub) return { fee: 0, proceeds: Number(amountCcy) };
+      const [fee, proceeds] = await this.hub.discountPreview(
+        core,
+        ethers.parseEther(String(amountCcy)),
+        BigInt(Math.floor(Number(maturityMs) / 1000))
+      );
+      return { fee: Number(ethers.formatEther(fee)), proceeds: Number(ethers.formatEther(proceeds)) };
+    },
+
+    async readGovernor() {
+      if (!this.governor) return null;
+      const threshold = Number(await this.governor.threshold());
+      const delay = Number(await this.governor.delay());
+      const count = Number(await this.governor.proposalCount());
+      const proposals = [];
+      for (let i = 1; i <= count; i++) {
+        const p = await this.governor.proposalOf(i);
+        proposals.push({
+          id: i,
+          target: p.target,
+          data: p.data,
+          eta: Number(p.eta) * 1000,
+          approvals: Number(p.approvals),
+          executed: p.executed,
+          cancelled: p.cancelled,
+          approvedByMe: this.account ? await this.governor.approvedBy(i, this.account) : false,
+        });
+      }
+      return { threshold, delay, count, proposals };
+    },
+
+    /**
+     * 服务不可用时的直连兜底：直接从合约读取快照（不含事件流）。
+     */
+    async readDirect() {
+      if (!this.hasDeployment()) throw new Error("缺少部署信息");
+      const provider =
+        this.readProvider ||
+        new ethers.JsonRpcProvider(
+          this.deployment.rpcUrl || window.APP_CONFIG.demoNetwork.rpcUrl,
+          Number(this.deployment.chainId || window.APP_CONFIG.demoNetwork.chainId),
+          { staticNetwork: true }
+        );
+      const c = this.deployment.contracts;
+      const hub = new ethers.Contract(c.hub, HUB_ABI, provider);
+      const token = new ethers.Contract(c.token, TOKEN_ABI, provider);
+      const registry = new ethers.Contract(c.registry, REGISTRY_ABI, provider);
+      const governor = new ethers.Contract(c.governor, GOVERNOR_ABI, provider);
+
+      const raw = await hub.stats();
+      const stats = {
+        confirmed: Number(ethers.formatEther(raw[0])),
+        outstanding: Number(ethers.formatEther(raw[1])),
+        discounted: Number(ethers.formatEther(raw[2])),
+        settled: Number(ethers.formatEther(raw[3])),
+        defaulted: Number(ethers.formatEther(raw[4])),
+        loss: Number(ethers.formatEther(raw[5])),
+        guaranteeLocked: Number(ethers.formatEther(raw[6])),
+        vouchers: Number(raw[7]),
+        discountFee: Number(ethers.formatEther(await hub.totalDiscountFee())),
+      };
+      const labels = new Map();
+      for (const account of this.deployment.accounts || []) labels.set(account.address.toLowerCase(), account.label);
+      const labelOf = (address) => labels.get(String(address).toLowerCase()) || util.short(address);
+      const vouchers = [];
+      for (let i = 1; i <= Math.min(stats.vouchers, 300); i++) {
+        const v = await hub.voucherOf(i);
+        const status = Number(v.status);
+        const maturityMs = Number(v.maturity) * 1000;
+        vouchers.push({
+          id: Number(v.id),
+          coreEnterprise: v.coreEnterprise,
+          coreLabel: labelOf(v.coreEnterprise),
+          holder: v.holder,
+          holderLabel: labelOf(v.holder),
+          amount: Number(ethers.formatEther(v.amount)),
+          guarantee: Number(ethers.formatEther(v.guarantee)),
+          maturity: maturityMs,
+          createdAt: Number(v.createdAt) * 1000,
+          settledAt: Number(v.settledAt) * 1000,
+          status,
+          statusLabel: ["未贴现", "已贴现", "已结清", "已违约"][status] || "未知",
+          tradeHash: v.tradeHash,
+          daysLeft: Math.max(0, Math.ceil((maturityMs - Date.now()) / 86400000)),
+          matured: maturityMs <= Date.now(),
+        });
+      }
+      const members = [];
+      for (const account of this.deployment.accounts || []) {
+        const member = await registry.memberOf(account.address);
+        members.push({
+          key: account.key,
+          label: account.label,
+          address: account.address,
+          role: Number(member[0]),
+          roleLabel: ["合约账户", "供应商", "核心企业", "银行/保理商", "监管方", "风控", "审计", "管理员"][Number(member[0])],
+          kyc: member[1],
+          frozen: member[2],
+          balance: Number(ethers.formatEther(await token.balanceOf(account.address))),
+        });
+      }
+      const signers = await governor.signers();
+      const blockNumber = await provider.getBlockNumber();
+      return {
+        updatedAt: new Date().toISOString(),
+        revision: `direct:${blockNumber}:${stats.vouchers}:${stats.confirmed}:${stats.discounted}:${stats.settled}:${stats.defaulted}`,
+        chain: {
+          connected: true,
+          chainId: Number(this.deployment.chainId),
+          blockNumber,
+          rpcUrl: this.deployment.rpcUrl,
+        },
+        deployment: {
+          hub: c.hub,
+          token: c.token,
+          registry: c.registry,
+          governor: c.governor,
+          deployedAt: this.deployment.deployedAt,
+          deployedBlock: this.deployment.deployedBlock,
+        },
+        stats,
+        token: {
+          symbol: "CCY",
+          totalSupply: Number(ethers.formatEther(await token.totalSupply())),
+          totalIssued: Number(ethers.formatEther(await token.totalIssued())),
+          totalBurned: Number(ethers.formatEther(await token.totalBurned())),
+          reserve: Number(ethers.formatEther(await token.reserveBalance())),
+          reserveRatioBps: Number(await token.reserveRatioBps()),
+        },
+        governor: {
+          threshold: Number(await governor.threshold()),
+          delay: Number(await governor.delay()),
+          proposalCount: Number(await governor.proposalCount()),
+          signers: signers.map((address) => ({ address, label: labelOf(address) })),
+        },
+        members,
+        vouchers,
+        events: [],
+        error: null,
+      };
+    },
+  };
+
+  window.Chain = Chain;
+})();

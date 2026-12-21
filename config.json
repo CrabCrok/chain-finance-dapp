@@ -1,0 +1,19 @@
+{
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8787,
+    "autoOpen": false
+  },
+  "chain": {
+    "rpcUrl": "http://127.0.0.1:8545",
+    "chainId": 31337,
+    "deploymentFile": "deployments/core.json",
+    "pollIntervalMs": 4000
+  },
+  "report": {
+    "time": "09:00",
+    "timezone": "Asia/Shanghai",
+    "pushEnabled": true,
+    "keepDays": 180
+  }
+}

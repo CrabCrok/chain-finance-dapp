@@ -1,0 +1,24 @@
+# 依赖与编译产物
+node_modules/
+artifacts/
+.hardhat-cache/
+cache/
+coverage/
+coverage.json
+
+# 部署产物（每次 npm run start 会重新生成）
+deployments/
+
+# 运行时数据（日报、通知、设置、事件缓存）
+data/
+
+# 环境变量与密钥
+.env
+.env.*
+!.env.example
+
+# 日志与临时文件
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db

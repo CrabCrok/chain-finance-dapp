@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>操作指南 · 链易融 DApp</title>
+    <meta name="description" content="链易融操作指南：演示账户、角色分工、确权/拆分/贴现/结算/治理的完整操作流程" />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%2310382f'/%3E%3Ctext x='32' y='44' font-size='30' text-anchor='middle' fill='%23cfe875'%3E%E8%9E%8D%3C/text%3E%3C/svg%3E" />
+    <link rel="stylesheet" href="./styles.css" />
+    <link rel="stylesheet" href="./guide.css" />
+  </head>
+  <body class="guide-body">
+    <header class="g-top">
+      <a class="g-brand" href="./index.html">
+        <span class="g-logo">⛓</span>
+        <span>
+          链易融 <em>Guide</em>
+          <small>使用说明 · 演示账户 · 操作流程</small>
+        </span>
+      </a>
+      <nav class="g-nav">
+        <a href="./index.html">交易平台</a>
+        <a href="./index.html#/vouchers">应收凭证</a>
+        <a href="./index.html#/members">联盟治理</a>
+        <a href="./index.html#/about">关于</a>
+      </nav>
+    </header>
+
+    <main class="g-wrap">
+      <section class="g-hero">
+        <p class="g-kicker">GETTING STARTED</p>
+        <h1>十分钟跑通供应链金融全链路</h1>
+        <p class="g-lead">
+          这套系统里有四类角色：<strong>核心企业</strong>确权应付账款，<strong>供应商</strong>持有并拆分流转凭证，<strong>银行</strong>按风险定价贴现，<strong>联盟管理员 / 风控 / 审计</strong>负责准入与参数治理。
+          所有角色都用钱包地址作为链上身份，不需要账号密码；下面把演示账户、每个角色能做什么、按什么顺序点，全部列出来。
+        </p>
+        <div class="g-chips">
+          <span class="g-chip">本地链 8545 · chainId 31337</span>
+          <span class="g-chip">聚合服务 8787</span>
+          <span class="g-chip">结算币 CCY</span>
+          <span class="g-chip">2/3 多签 + 时间锁</span>
+        </div>
+      </section>
+
+      <section class="g-section">
+        <div class="g-sec-head">
+          <span class="g-kicker">ACCOUNTS</span>
+          <h2>演示账户（Hardhat 本地链）</h2>
+          <p>这些私钥只用于本地测试链，不要用于主网或真实资产。导入 MetaMask 后，网络选 Hardhat 本地链（RPC <code>http://127.0.0.1:8545</code>，chainId 31337）。</p>
+        </div>
+        <div class="g-table-wrap">
+          <table class="g-table">
+            <thead>
+              <tr><th>角色</th><th>地址</th><th>私钥（导入 MetaMask）</th><th>用途</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><span class="g-tag">联盟管理员</span></td><td><code>0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266</code></td><td><code>0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80</code></td><td>开户 / KYC / 解冻；治理签名人</td></tr>
+              <tr><td><span class="g-tag">风控专员</span></td><td><code>0x70997970C51812dc3A010C7d01b50e0d17dc79C8</code></td><td><code>0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d</code></td><td>冻结账户；治理签名人</td></tr>
+              <tr><td><span class="g-tag">审计专员</span></td><td><code>0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC</code></td><td><code>0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a</code></td><td>治理签名人；只读审计</td></tr>
+              <tr><td><span class="g-tag">监管观察员</span></td><td><code>0x90F79bf6EB2c4f870365E785982E1f101E93b906</code></td><td><code>0x7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6</code></td><td>只读查看全链路</td></tr>
+              <tr><td><span class="g-tag g-tag-admin">核心企业 · 浙禾制造</span></td><td><code>0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65</code></td><td><code>0x47e179ec197488593b187f80a00eb0da91f1b9d0b13f8733639f19c30a34926a</code></td><td>确权应付账款、到期付款</td></tr>
+              <tr><td><span class="g-tag g-tag-admin">核心企业 · 远航建工</span></td><td><code>0x9965507D1a55bcC2695C58ba16FB37d819B0A4dc</code></td><td><code>0x8b3a350cf5c34c9194ca85829a2df0ec3153be0318b5e2d3348e872092edffba</code></td><td>违约样本：资金链断裂后到期无力支付</td></tr>
+              <tr><td><span class="g-tag g-tag-bank">一级供应商 · 恒达材料</span></td><td><code>0x976EA74026E726554dB657fA54763abd0C3a0aa9</code></td><td><code>0x92db14e403b83dfe3df233f83dfa3a0d7096f21ca9b0d6d6b8d88b2b4ec1564e</code></td><td>持有 / 拆分 / 转让 / 申请贴现</td></tr>
+              <tr><td><span class="g-tag g-tag-bank">二级供应商 · 精锐配件</span></td><td><code>0x14dC79964da2C08b23698B3D3cc7Ca32193d9955</code></td><td><code>0x4bbbf85ce3377467afe5d46f804f221813b2bb87f24d81f60f1fcdbf7cbf4356</code></td><td>接收拆分凭证、继续向上游流转</td></tr>
+              <tr><td><span class="g-tag g-tag-bank">三级供应商 · 小微工坊</span></td><td><code>0x23618e81E3f5cdF7f54C3d65f7FBc0aBf5B21E8f</code></td><td><code>0xdbda1821b80551c9d65939329250298aa3472ba22feea921c0cf5d620ea67b97</code></td><td>凭证最终持有人，验证信用穿透</td></tr>
+              <tr><td><span class="g-tag g-tag-bank">银行 · 钱塘商行</span></td><td><code>0xa0Ee7A142d267C1f36714E4a8F75612F20a79720</code></td><td><code>0x2a871d0798f97d79848a013d4936a73bf4cc922c825d33c1cf7073dff6d409c6</code></td><td>贴现买入凭证、到期收款</td></tr>
+              <tr><td><span class="g-tag g-tag-bank">银行 · 之江农商</span></td><td><code>0xBcd4042DE499D14e55001CcbB24a551F3b954096</code></td><td><code>0xf214f2b2cd398c806f84e317254e0f0b801d0643303237d97a22a48e01628897</code></td><td>部分贴现、与钱塘商行形成竞争定价</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="g-note">
+          结算币 CCY 需要手动添加到 MetaMask 才会显示余额：合约地址见「关于」页的 ChainYuan 地址，符号 <code>CCY</code>，小数 18。不添加也不影响交易。
+        </div>
+      </section>
+
+      <section class="g-section">
+        <div class="g-sec-head">
+          <span class="g-kicker">FLOW A</span>
+          <h2>核心企业确权（资产端生成凭证）</h2>
+          <p>用 <strong>核心企业 · 浙禾制造</strong> 账户操作。</p>
+        </div>
+        <ol class="g-steps">
+          <li><div class="g-step-title">连接钱包</div>打开 <code>http://127.0.0.1:8787</code>，右上角「连接钱包」，在 MetaMask 中切换到核心企业账户并确认。</li>
+          <li><div class="g-step-title">进入应收凭证页</div>点击导航「应收凭证」，右上角出现「＋ 确权应收」。</li>
+          <li><div class="g-step-title">填写确权信息</div>选择供应商、金额（如 100000）、到期日（默认 90 天后）、贸易合同摘要（如 HT-2026-001），确认。</li>
+          <li><div class="g-step-title">看到什么</div>列表出现新凭证，状态「未贴现」，保证金自动锁定 20%，核心企业 CCY 余额减少 20%。</li>
+        </ol>
+        <div class="g-expect">预期：链上新增 <code>ReceivableConfirmed</code> 事件；核心企业已确权余额增加；总览页「累计确权」「未到期余额」同步变化。</div>
+      </section>
+
+      <section class="g-section">
+        <div class="g-sec-head">
+          <span class="g-kicker">FLOW B</span>
+          <h2>多级拆分与银行贴现</h2>
+          <p>先用 <strong>一级供应商 · 恒达材料</strong> 拆分，再切到 <strong>银行 · 钱塘商行</strong> 贴现。</p>
+        </div>
+        <ol class="g-steps">
+          <li><div class="g-step-title">供应商拆分</div>切换到一级供应商，进入「我的」，找到刚确权的凭证，点「拆分转让」，选择二级供应商、填写部分金额（如 40000），确认。</li>
+          <li><div class="g-step-title">看到什么</div>原凭证面值减少、保证金按比例缩减；生成一张新凭证归二级供应商，编号更大，状态仍为「未贴现」。</li>
+          <li><div class="g-step-title">银行贴现</div>切换到银行账户，进入「应收凭证」，在未贴现凭证上点「贴现」，输入金额，页面会实时试算扣息与实付；确认。</li>
+          <li><div class="g-step-title">看到什么</div>凭证状态变为「已贴现」，持有人变为银行；供应商 CCY 余额增加（面值减贴息）；银行余额减少。</li>
+        </ol>
+        <div class="g-expect">预期：同一张凭证不能重复贴现（状态机拦截）；已贴现凭证不能再由供应商转让；贴现率由核心企业风险定价，由治理提案修改。</div>
+      </section>
+
+      <section class="g-section">
+        <div class="g-sec-head">
+          <span class="g-kicker">FLOW C</span>
+          <h2>到期结算与违约处置</h2>
+          <p>种子数据里已经准备了「已结清」与「已违约」样本，可以直接观察；也可以自己走一遍。</p>
+        </div>
+        <ol class="g-steps">
+          <li><div class="g-step-title">到期结算</div>凭证到期后，任何人（供应商、银行、管理员）都可以点「到期结算」。合约先尝试从核心企业划款：成功则结清并把保证金退回核心企业。</li>
+          <li><div class="g-step-title">违约处置</div>如果核心企业余额不足或未授权，宽限期（默认 7 天）内会失败回滚；超过宽限期再触发，合约判定违约，把该凭证锁定的保证金赔付给持有人，剩余部分记为损失。</li>
+          <li><div class="g-step-title">看到什么</div>总览页「已结清」「违约损失」「保证金锁定」变化；链上账本出现 <code>VoucherSettled</code> 或 <code>VoucherDefaulted</code> 事件。</li>
+        </ol>
+        <div class="g-expect">预期：已结清/已违约凭证不能再转让或贴现；违约凭证的保证金归零；对账脚本 <code>npm run reconcile</code> 仍全部通过。</div>
+      </section>
+
+      <section class="g-section">
+        <div class="g-sec-head">
+          <span class="g-kicker">FLOW D</span>
+          <h2>联盟治理：2/3 多签 + 时间锁</h2>
+          <p>用 <strong>联盟管理员</strong> 发起提案，再切换 <strong>风控</strong> 与 <strong>审计</strong> 审批。</p>
+        </div>
+        <ol class="g-steps">
+          <li><div class="g-step-title">发起提案</div>管理员进入「联盟治理」，点「提案：调整贴现率」，选择核心企业、填写新的年化贴现率（如 700 = 7%），提交。</li>
+          <li><div class="g-step-title">审批</div>切换风控账户，在提案上点「审批」；再切审计账户点「审批」。此时已满足 2/3。</li>
+          <li><div class="g-step-title">等待时间锁</div>提案的可执行时间在 1 小时后；提前点「执行」会被合约以 <code>TooEarly</code> 拒绝。</li>
+          <li><div class="g-step-title">执行</div>时间锁到期后点「执行」，贴现率生效；链上新增 <code>Executed</code> 事件。</li>
+        </ol>
+        <div class="g-expect">预期：管理员直接调用 <code>setDiscountRate</code> 会被 <code>NotGovernor</code> 拒绝；非签名人不能发起提案；0 票、1 票时执行都会被拒。</div>
+      </section>
+
+      <section class="g-section">
+        <div class="g-sec-head">
+          <span class="g-kicker">FAQ</span>
+          <h2>常见问题</h2>
+        </div>
+        <div class="g-faq">
+          <details>
+            <summary>为什么页面数据比交易慢几秒？</summary>
+            <p>交易回执是百毫秒级（本地链）。页面在交易后会先直连合约刷新数字，同时调用 <code>POST /api/index/refresh</code> 让索引器立即补块并返回最新快照，事件流通常 150 毫秒内出现；后台 4 秒轮询只作为兜底。所以「慢」的真正来源不是区块确认，而是索引可见延迟——这一环已经实测并优化。</p>
+          </details>
+          <details>
+            <summary>报错 Nonce too high 怎么办？</summary>
+            <p>本地链重启后交易序号归零，而 MetaMask 还记着旧序号。打开 MetaMask → 设置 → 高级 → 清除活动标签数据，然后刷新页面重连即可。</p>
+          </details>
+          <details>
+            <summary>为什么有些按钮不出现？</summary>
+            <p>按钮按链上角色显示：只有核心企业能确权，只有凭证持有人能拆分，只有银行能贴现，只有管理员能开户/KYC，只有治理签名人能发起和审批提案。连接错账户时按钮不会出现，交易也会被合约拒绝。</p>
+          </details>
+          <details>
+            <summary>CCY 是什么？和 ETH 有什么区别？</summary>
+            <p>CCY 是联盟内的结算币，1 CCY = 1 元虚拟购买力，用于保证金、贴现款和到期付款；ETH 只是本地链的 gas，余额显示在 MetaMask 里。CCY 按已登记储备发行，不能超发。</p>
+          </details>
+          <details>
+            <summary>为什么这个平台必须用区块链？</summary>
+            <p>核心企业、供应商、银行三方互不信任：核心企业不会把全部应付数据交给某一家银行，银行之间也不共享客户，平台运营方可能伪造贸易背景或重复登记。链上凭证编号唯一、持有人和每一手转让都留痕，任何一方不能单方面改写——这是重复融资和确权纠纷在技术上被排除的前提。</p>
+          </details>
+          <details>
+            <summary>怎么重置演示数据？</summary>
+            <p>本地链是内存链，重启即清空。关闭启动窗口后重新双击桌面启动器，或执行 <code>npm run start</code>，会自动重新部署、播种并启动服务。</p>
+          </details>
+        </div>
+      </section>
+
+      <section class="g-section">
+        <div class="g-sec-head">
+          <span class="g-kicker">COMMANDS</span>
+          <h2>常用命令</h2>
+        </div>
+        <div class="g-note">
+          <p><code>npm run start</code> 一键启动（建链 → 部署 → 播种 → 起服务）</p>
+          <p><code>npm run demo</code> 完整业务场景（35 项断言，需空链）</p>
+          <p><code>npm run reconcile</code> 日终试算平衡（11 项恒等式）</p>
+          <p><code>npm run adversarial</code> 对抗演示（中心化篡改 vs 链上拦截）</p>
+          <p><code>npm run bench</code> 延迟基准（读 / 写 / 索引三段）</p>
+        </div>
+      </section>
+    </main>
+
+    <footer class="g-foot">
+      <span>链易融 DApp · 多级应收账款确权与流转 · 区块链课程项目</span>
+      <span>本地测试链与演示结算币，不涉及真实资金</span>
+    </footer>
+  </body>
+</html>
