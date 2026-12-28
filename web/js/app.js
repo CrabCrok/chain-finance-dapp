@@ -1275,6 +1275,7 @@
     }
     if (window.Chain) {
       window.Chain.onAccountChange = async () => {
+        const previous = state.account;
         state.account = window.Chain.account;
         state.member = window.Chain.member;
         state.balance = window.Chain.balance;
@@ -1288,6 +1289,11 @@
         }
         updateChrome();
         render();
+        if (window.Chain.account) {
+          toast(`已切换到 ${short(window.Chain.account)}（${roleName(state.member && state.member.role)}）`);
+        } else if (previous) {
+          toast("钱包已断开连接", "error");
+        }
       };
     }
 
@@ -1320,8 +1326,28 @@
       }
     });
 
+    // 窗口重新聚焦 / 切回标签页时主动核对钱包账户，兜底可能漏掉的 accountsChanged 事件
+    const resyncWallet = () => {
+      if (window.Chain && window.Chain.account && window.Chain.syncAccount) {
+        window.Chain.syncAccount().catch(() => {});
+      }
+    };
+    window.addEventListener("focus", resyncWallet);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) resyncWallet();
+    });
+
     setInterval(async () => {
       if (state.busy) return;
+      // 定时核对钱包账户：MetaMask 切换账户若漏发事件，这里 5 秒内也会同步过来
+      if (window.Chain && window.Chain.account && window.Chain.syncAccount) {
+        try {
+          const changed = await window.Chain.syncAccount();
+          if (changed) return; // onAccountChange 已经刷新并重绘
+        } catch {
+          // 忽略
+        }
+      }
       await refreshSnapshot();
       if (state.account) {
         try {

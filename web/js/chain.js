@@ -166,27 +166,51 @@
       return { account: this.account, chainId: this.chainId };
     },
 
+    /** 应用钱包当前账户（事件回调与主动核对共用），账户确实变化时返回 true */
+    async applyWalletAccount(accounts) {
+      const next = accounts && accounts[0] ? accounts[0] : null;
+      if (next === this.account) return false;
+      this.account = next;
+      this.mode = next ? "chain" : "readonly";
+      if (next) {
+        try {
+          await this.refreshAccount();
+        } catch {
+          // 忽略
+        }
+      } else {
+        this.member = null;
+        this.balance = 0;
+      }
+      if (this.onAccountChange) this.onAccountChange(this.account);
+      return true;
+    },
+
     bindWalletEvents() {
       if (!window.ethereum || !window.ethereum.on || this._bound) return;
       this._bound = true;
-      window.ethereum.on("accountsChanged", async (accounts) => {
-        this.account = accounts && accounts[0] ? accounts[0] : null;
-        this.mode = this.account ? "chain" : "readonly";
-        if (this.account) {
-          try {
-            await this.refreshAccount();
-          } catch {
-            // 忽略
-          }
-        } else {
-          this.member = null;
-          this.balance = 0;
-        }
-        if (this.onAccountChange) this.onAccountChange(this.account);
+      window.ethereum.on("accountsChanged", (accounts) => {
+        this.applyWalletAccount(accounts);
       });
       window.ethereum.on("chainChanged", () => {
         window.location.reload();
       });
+    },
+
+    /**
+     * 主动向钱包核对当前账户（eth_accounts，不会弹窗）。
+     * 某些情况下扩展的 accountsChanged 事件没有送达页面（例如在侧边栏切换账户、
+     * 扩展后台休眠后唤醒），页面在窗口重新聚焦、切回标签页以及每次定时刷新时调用本方法兜底。
+     */
+    async syncAccount() {
+      if (!this.hasWallet() || !this.account) return false;
+      let accounts;
+      try {
+        accounts = await window.ethereum.request({ method: "eth_accounts" });
+      } catch {
+        return false;
+      }
+      return this.applyWalletAccount(accounts);
     },
 
     async refreshAccount() {

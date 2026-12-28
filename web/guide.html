@@ -186,6 +186,10 @@
             <p>MetaMask 面板里「预计变化 / 网络费 / 速度」的转圈是扩展自己在做交易模拟与安全检查（部分依赖它的远程服务），网页控制不了；页面这边已经把预检、费率、序号全部改成直连本地节点算好，钱包只收到 1 次带全字段（gas / gasPrice / nonce）的 <code>eth_sendTransaction</code>。如果还是嫌慢，直接点顶栏的 <code>⚡ 本地签名</code> 切到演示快速模式——不弹 MetaMask，点击到上链约 47 毫秒（同一笔交易、同一个链上地址）。想演示真实钱包交互时再点一下切回 <code>🦊 钱包确认</code> 即可。</p>
           </details>
           <details>
+            <summary>在 MetaMask 里切换了账户，网页为什么还是上一个账户？</summary>
+            <p>正常情况扩展会立刻发出 <code>accountsChanged</code> 事件，页面同步切换；但在侧边栏切换、扩展后台休眠等情况下事件偶尔会漏发。现在页面做了兜底：切回本标签页或窗口重新聚焦时立即向钱包核对一次当前账户（<code>eth_accounts</code>，不会弹窗），此外每 5 秒的定时刷新也会顺带核对；账户确实变化后，顶栏地址、角色、按钮和权限都会跟着更新，并弹出「已切换到 0x…（角色）」提示。如果 5 秒内仍未变化，可按 <code>Ctrl+F5</code> 刷新页面后重新连接。</p>
+          </details>
+          <details>
             <summary>报错 Nonce too high 怎么办？</summary>
             <p>本地链重启后交易序号归零，而 MetaMask 还记着旧序号。打开 MetaMask → 设置 → 高级 → 清除活动标签数据，然后刷新页面重连即可。</p>
           </details>
