@@ -193,11 +193,25 @@
     const banner = $("modeBanner");
     const bannerText = $("modeBannerText");
 
+    const signBtn = $("signModeBtn");
     if (window.Chain && window.Chain.account) {
       badge.textContent = `真链 · ${window.Chain.chainId || 31337}`;
       button.textContent = short(window.Chain.account);
       banner.classList.add("hidden");
+      const canFast = Boolean(window.Chain.hasDemoKey && window.Chain.hasDemoKey(window.Chain.account));
+      if (signBtn) {
+        signBtn.classList.toggle("hidden", !canFast);
+        if (canFast) {
+          const fast = window.Chain.isFastSigning();
+          signBtn.textContent = fast ? "⚡ 本地签名" : "🦊 钱包确认";
+          signBtn.title = fast
+            ? "当前：演示私钥在页面内直接签名，不弹钱包（毫秒级）。点击切换为由 MetaMask 弹窗确认"
+            : "当前：由 MetaMask 弹窗确认。点击切换为本地演示私钥签名（毫秒级）";
+          signBtn.classList.toggle("sign-btn-fast", fast);
+        }
+      }
     } else {
+      if (signBtn) signBtn.classList.add("hidden");
       const connected = state.snapshot && state.snapshot.chain && state.snapshot.chain.connected;
       badge.textContent = connected ? "只读 · 已连接链" : "离线";
       button.textContent = "连接钱包";
@@ -1041,9 +1055,10 @@
     // 立刻给出反馈：按钮变成「等待钱包确认…」，避免用户以为点击没生效而重复点
     const button = document.querySelector(".modal:not(.hidden) .btn-primary");
     const originalText = button ? button.textContent : "";
+    const fastSigning = Boolean(window.Chain && window.Chain.isFastSigning && window.Chain.isFastSigning());
     if (button) {
       button.disabled = true;
-      button.textContent = "等待钱包确认…";
+      button.textContent = fastSigning ? "正在上链…" : "等待钱包确认…";
     }
     try {
       await fn();
@@ -1069,6 +1084,19 @@
     switch (act) {
       case "connect":
         return connect();
+      case "toggle-sign-mode": {
+        if (!window.Chain || !window.Chain.account) return;
+        if (!window.Chain.hasDemoKey(window.Chain.account)) {
+          return toast("当前钱包账户不在演示账户表里，只能由 MetaMask 签名", "error");
+        }
+        const mode = window.Chain.toggleSignMode();
+        updateChrome();
+        return toast(
+          mode === "fast"
+            ? "已切换：⚡ 本地演示私钥签名（不弹钱包，毫秒级上链）"
+            : "已切换：🦊 MetaMask 弹窗确认（演示真实钱包交互）"
+        );
+      }
       case "refresh":
         await refreshSnapshot();
         render();

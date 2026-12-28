@@ -205,6 +205,26 @@ code,
   white-space: nowrap;
 }
 
+.sign-btn {
+  padding: 7px 12px;
+  border-radius: 99px;
+  border: 1px solid var(--line-strong);
+  background: var(--card);
+  color: var(--ink-soft);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.sign-btn:hover {
+  border-color: var(--ink-soft);
+}
+.sign-btn.sign-btn-fast {
+  color: #1f6b4c;
+  background: var(--lime-soft);
+  border-color: #b9d98a;
+}
+
 .mode-badge.mode-chain {
   color: #1f6b4c;
   background: var(--green-soft);

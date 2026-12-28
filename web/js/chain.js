@@ -7,11 +7,12 @@
  * 性能设计：
  *   - 读路径（余额、身份、治理提案、贴现试算）直连本地 RPC，不经过 MetaMask，
  *     页面每 5 秒的定时刷新不会占用钱包后台，点击「确认」时弹窗更快；
- *   - 写路径不走 ethers 的 JsonRpcSigner（它会先查块高、串行估算、确认后每 4 秒才轮询回执）：
- *     预检 gas、gasPrice、nonce 全部直连节点并行取好，MetaMask 只收到 1 次 eth_sendTransaction，
- *     且字段给全，弹窗不用再自己估算/查费率；回执直连节点每 100ms 轮询；
- *   - 打开操作弹窗时预热钱包后台（eth_chainId），弹窗打开期间每 20 秒续一次，
- *     避免用户思考超过 30 秒后扩展后台休眠、点击确认时还要再唤醒。
+ *   - 写路径支持两种签名方式（顶栏可切换）：
+ *     · fast（默认）：页面内用该演示账户的 Hardhat 测试私钥签名后 eth_sendRawTransaction，
+ *       全程不经过 MetaMask，点击到上链约 100ms；
+ *     · metamask：预检 gas、gasPrice、nonce 全部直连节点取好，钱包只收到 1 次带全字段的
+ *       eth_sendTransaction；回执直连节点轮询。速度受扩展自身模拟/安全服务影响；
+ *   - 打开操作弹窗时预热钱包后台（eth_chainId），弹窗打开期间每 20 秒续一次（仅 metamask 模式）。
  */
 (function () {
   const util = window.APP_UTIL;
@@ -200,12 +201,51 @@
       this.balance = Number(ethers.formatEther(await this.token.balanceOf(this.account)));
     },
 
+    // ------------------------------------------------------------ 签名方式
     /**
-     * 写交易：点击到钱包弹窗只做 1 次 RPC，其余全部直连节点预计算好。
-     *   1) 直连节点并行取 gas 预检、gasPrice、nonce（若预检 revert，直接解析出合约错误名，不弹钱包）；
-     *   2) eth_sendTransaction 时把 gas / gasPrice / nonce 一起给全，
-     *      MetaMask 不用再自己估算、查费率、查序号，弹窗里的网络费能立刻显示；
-     *   3) 回执直连节点每 100ms 轮询，不再经由 MetaMask（避免确认面板收起时请求被卡住）。
+     * 两种签名方式：
+     *   fast     —— 页面内用该账户对应的 Hardhat 公开测试私钥直接签名（本地演示用，毫秒级，不弹钱包）
+     *   metamask —— 交给 MetaMask 弹窗确认（演示真实钱包交互，速度受扩展自身的模拟/安全服务影响）
+     * 默认 fast；连接的钱包账户不在演示账户表里时自动回落到 metamask。
+     */
+    getSignMode() {
+      try {
+        const saved = window.localStorage.getItem("cy_sign_mode");
+        if (saved === "fast" || saved === "metamask") return saved;
+      } catch {
+        // 忽略 localStorage 不可用
+      }
+      return "fast";
+    },
+
+    hasDemoKey(address) {
+      const keys = window.CHAINHUB_DEMO_KEYS || {};
+      return Boolean(address && keys[String(address).toLowerCase()]);
+    },
+
+    isFastSigning() {
+      return this.getSignMode() === "fast" && this.account && this.hasDemoKey(this.account);
+    },
+
+    setSignMode(mode) {
+      try {
+        window.localStorage.setItem("cy_sign_mode", mode === "metamask" ? "metamask" : "fast");
+      } catch {
+        // 忽略
+      }
+      return this.getSignMode();
+    },
+
+    toggleSignMode() {
+      return this.setSignMode(this.getSignMode() === "fast" ? "metamask" : "fast");
+    },
+
+    /**
+     * 写交易：点击后只做 1 次「广播」调用，其余全部直连节点预计算好。
+     *   1) 直连节点并行取 gas 预检、gasPrice、nonce（若预检 revert，直接解析出合约错误名，不广播）；
+     *   2) fast 模式：ethers.Wallet 在页面内签名后 eth_sendRawTransaction，全程不经过 MetaMask；
+     *      metamask 模式：eth_sendTransaction 带上 gas / gasPrice / nonce，弹窗不必再自己估算；
+     *   3) 回执直连节点轮询（fast 模式 40ms，metamask 模式 100ms）。
      */
     async sendTx(contractKey, method, args) {
       if (!this.hasWallet() || !this.account) throw new Error("请先连接钱包");
@@ -230,21 +270,48 @@
         throw new Error(decodeError(error, contracts));
       }
 
-      const tx = {
-        ...baseTx,
-        gas: toHex((BigInt(estimateHex) * 12n) / 10n + 2000n),
-        gasPrice: gasPriceHex,
-        nonce: nonceHex,
-      };
+      const gasLimit = (BigInt(estimateHex) * 12n) / 10n + 2000n;
+      const gasPrice = BigInt(gasPriceHex);
+      const nonce = Number(BigInt(nonceHex));
+      const fast = this.isFastSigning();
 
       let hash;
-      try {
-        hash = await window.ethereum.request({ method: "eth_sendTransaction", params: [tx] });
-      } catch (error) {
-        throw new Error(decodeError(error, contracts));
+      if (fast) {
+        try {
+          const key = (window.CHAINHUB_DEMO_KEYS || {})[String(this.account).toLowerCase()];
+          const wallet = new ethers.Wallet(key);
+          const chainId = Number(this.deployment.chainId || window.APP_CONFIG.demoNetwork.chainId || 31337);
+          const signed = await wallet.signTransaction({
+            type: 0,
+            chainId,
+            nonce,
+            to,
+            data,
+            value: 0n,
+            gasLimit,
+            gasPrice,
+          });
+          hash = await rpcDirect(rpcUrl, "eth_sendRawTransaction", [signed]);
+        } catch (error) {
+          throw new Error(decodeError(error, contracts));
+        }
+      } else {
+        const tx = {
+          ...baseTx,
+          gas: toHex(gasLimit),
+          gasPrice: gasPriceHex,
+          nonce: nonceHex,
+        };
+        try {
+          hash = await window.ethereum.request({ method: "eth_sendTransaction", params: [tx] });
+        } catch (error) {
+          throw new Error(decodeError(error, contracts));
+        }
       }
 
-      for (let i = 0; i < 200; i++) {
+      const interval = fast ? 40 : 100;
+      const attempts = fast ? 150 : 200;
+      for (let i = 0; i < attempts; i++) {
         try {
           const receipt = await rpcDirect(rpcUrl, "eth_getTransactionReceipt", [hash]);
           if (receipt) {
@@ -255,13 +322,14 @@
           if (String(error.message || "").includes("执行失败")) throw error;
           // 单次读取失败忽略，继续轮询
         }
-        await new Promise((resolve) => setTimeout(resolve, 100));
+        await new Promise((resolve) => setTimeout(resolve, interval));
       }
       throw new Error("等待交易回执超时，请刷新页面查看");
     },
 
-    /** 预热钱包后台：打开弹窗时顺手调用，避免点击「确认」时才唤醒扩展 */
+    /** 预热钱包后台：打开弹窗时顺手调用，避免点击「确认」时才唤醒扩展（本地签名模式不需要） */
     warmup() {
+      if (this.isFastSigning()) return;
       if (this.hasWallet()) {
         window.ethereum.request({ method: "eth_chainId" }).catch(() => {});
       }

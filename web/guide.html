@@ -71,6 +71,12 @@
         <div class="g-note">
           结算币 CCY 需要手动添加到 MetaMask 才会显示余额：合约地址见「关于」页的 ChainYuan 地址，符号 <code>CCY</code>，小数 18。不添加也不影响交易。
         </div>
+        <div class="g-note">
+          <p><strong>两种签名方式（连接钱包后，顶栏右侧可一键切换）：</strong></p>
+          <p><code>⚡ 本地签名</code>（默认）：页面内用该演示账户的 Hardhat 测试私钥签名并直接广播到本地链，点击到上链约 47 毫秒，不弹 MetaMask，适合课堂连续演示。</p>
+          <p><code>🦊 钱包确认</code>：交给 MetaMask 弹窗确认，用来演示真实钱包交互；等待时间取决于扩展自身的交易模拟与安全检查，本地链上可能要几秒。</p>
+          <p>两种方式发出的是同一笔交易、对应同一个链上地址、权限完全一致；连接的钱包账户若不在下方演示账户表中，只能走 MetaMask 确认。</p>
+        </div>
       </section>
 
       <section class="g-section">
@@ -177,7 +183,7 @@
           </details>
           <details>
             <summary>为什么点了「确认贴现」后，MetaMask 面板还要转圈？</summary>
-            <p>页面这边已经压到最短：点击后不再经过钱包做预检、查费率、查序号，而是直连本地节点一次算好，MetaMask 只收到 1 次带全字段（gas / gasPrice / nonce）的 <code>eth_sendTransaction</code>；回执也直连节点每 100 毫秒轮询。面板里「预计变化 / 网络费 / 速度」的转圈是 MetaMask 自己在做交易模拟与安全检查（部分依赖它的远程服务），不由网页控制，通常一两秒内完成。如果长时间不动，可确认 MetaMask 已解锁并保持侧边栏打开、浏览器只留本项目和钱包扩展，或在 MetaMask「设置 → 安全与隐私」里关闭安全预警等增强功能后再试（不同版本名称略有差异）。</p>
+            <p>MetaMask 面板里「预计变化 / 网络费 / 速度」的转圈是扩展自己在做交易模拟与安全检查（部分依赖它的远程服务），网页控制不了；页面这边已经把预检、费率、序号全部改成直连本地节点算好，钱包只收到 1 次带全字段（gas / gasPrice / nonce）的 <code>eth_sendTransaction</code>。如果还是嫌慢，直接点顶栏的 <code>⚡ 本地签名</code> 切到演示快速模式——不弹 MetaMask，点击到上链约 47 毫秒（同一笔交易、同一个链上地址）。想演示真实钱包交互时再点一下切回 <code>🦊 钱包确认</code> 即可。</p>
           </details>
           <details>
             <summary>报错 Nonce too high 怎么办？</summary>
