@@ -15,6 +15,8 @@ interface ISettlementToken {
     function transfer(address to, uint256 value) external returns (bool);
 
     function transferFrom(address from, address to, uint256 value) external returns (bool);
+
+    function paused() external view returns (bool);
 }
 
 /**
@@ -46,6 +48,8 @@ contract ReceivableHub {
     uint8 public constant STATUS_DISCOUNTED = 1;
     uint8 public constant STATUS_SETTLED = 2;
     uint8 public constant STATUS_DEFAULTED = 3;
+    /// @notice 核心企业已付款、但持有人被冻结 / KYC 失效，资金暂存隔离托管，债权归属不变
+    uint8 public constant STATUS_HELD = 4;
 
     uint256 public constant BPS = 10_000;
     uint256 public constant YEAR = 365 days;
@@ -61,6 +65,23 @@ contract ReceivableHub {
         uint64 settledAt;
         uint8 status;
         bytes32 tradeHash;
+        uint256 parentId; // 拆分 / 贴现分拆生成的子凭证指向源凭证；根凭证为 0
+    }
+
+    /**
+     * @notice 持有人发起的一次性贴现订单：
+     *         银行只能按订单指定的凭证、金额、银行和最低实收执行，不能单方面发起贴现。
+     */
+    struct DiscountOrder {
+        uint256 id;
+        uint256 voucherId;
+        address holder;
+        address bank;
+        uint256 amount;
+        uint256 minProceeds;
+        uint64 deadline;
+        bool used;
+        bool cancelled;
     }
 
     IMemberRegistry public immutable registry;
@@ -76,6 +97,12 @@ contract ReceivableHub {
 
     uint256 public voucherCount;
     mapping(uint256 => Voucher) private _vouchers;
+    /// @notice (核心企业, 发票/应收明细唯一编号) 去重，防止同一基础应收被重复确权
+    mapping(address => mapping(bytes32 => bool)) public usedTradeHash;
+    uint256 public discountOrderCount;
+    mapping(uint256 => DiscountOrder) private _discountOrders;
+    /// @notice 冻结 / KYC 失效期间隔离托管的待领取款，仍归属原持有人
+    mapping(address => uint256) public claimableBalance;
     mapping(address => uint256) public coreOutstanding;
     mapping(address => uint256) public creditLimit;
     /// @notice 各核心企业的年化贴现率（万分比）
@@ -110,13 +137,24 @@ contract ReceivableHub {
         uint256 amount,
         uint256 newVoucherId
     );
+    event DiscountRequested(
+        uint256 indexed orderId,
+        uint256 indexed voucherId,
+        address indexed holder,
+        address bank,
+        uint256 amount,
+        uint256 minProceeds,
+        uint64 deadline
+    );
+    event DiscountRequestCancelled(uint256 indexed orderId, address indexed holder);
     event VoucherDiscounted(
         uint256 indexed voucherId,
         address indexed bank,
         uint256 amount,
         uint256 proceeds,
         uint256 fee,
-        uint256 rateBps
+        uint256 rateBps,
+        uint256 orderId
     );
     event VoucherSettled(
         uint256 indexed voucherId,
@@ -132,6 +170,14 @@ contract ReceivableHub {
         uint256 guaranteePaid,
         uint256 loss
     );
+    event VoucherHeld(
+        uint256 indexed voucherId,
+        address indexed coreEnterprise,
+        address indexed holder,
+        uint256 amount,
+        uint256 guaranteeReleased
+    );
+    event WithheldClaimed(address indexed holder, uint256 amount);
     event GovernorUpdated(address indexed previousGovernor, address indexed newGovernor);
     event ParamsUpdated(uint256 guaranteeRatioBps, uint256 gracePeriod, uint256 maxTenor);
     event CreditLimitUpdated(address indexed coreEnterprise, uint256 limit);
@@ -159,6 +205,16 @@ contract ReceivableHub {
     error SelfDiscount();
     error Reentrancy();
     error InvalidParams();
+    error TradeHashUsed(bytes32 tradeHash);
+    error OrderNotFound();
+    error OrderNotHolder();
+    error OrderBankMismatch(address expected, address actual);
+    error OrderExpired(uint64 deadline);
+    error OrderUsed();
+    error OrderCancelled();
+    error MinProceedsNotMet(uint256 proceeds, uint256 minProceeds);
+    error NoClaimableBalance();
+    error HolderBlocked(address holder);
 
     modifier onlyGovernor() {
         if (msg.sender != governor) revert NotGovernor();
@@ -226,7 +282,7 @@ contract ReceivableHub {
      * @param supplier 一级供应商（凭证初始持有人）
      * @param amount 应收账款面值（CCY）
      * @param maturity 到期时间戳
-     * @param tradeHash 贸易合同/发票摘要（链下内容与链上凭证的绑定）
+     * @param tradeHash 发票 / 应收明细级业务唯一编号哈希（同一核心企业下不可重复确权）
      */
     function confirmReceivable(address supplier, uint256 amount, uint64 maturity, bytes32 tradeHash)
         external
@@ -239,6 +295,7 @@ contract ReceivableHub {
         _requireActive(supplier, ROLE_SUPPLIER);
         if (amount == 0) revert InvalidAmount();
         if (tradeHash == bytes32(0)) revert InvalidTradeHash();
+        if (usedTradeHash[msg.sender][tradeHash]) revert TradeHashUsed(tradeHash);
         if (uint256(maturity) <= block.timestamp) revert InvalidMaturity();
         if (uint256(maturity) > block.timestamp + maxTenor) revert TenorTooLong();
 
@@ -252,6 +309,7 @@ contract ReceivableHub {
             if (!token.transferFrom(msg.sender, address(this), guarantee)) revert GuaranteeTransferFailed();
         }
 
+        usedTradeHash[msg.sender][tradeHash] = true;
         voucherId = ++voucherCount;
         _vouchers[voucherId] = Voucher({
             id: voucherId,
@@ -263,7 +321,8 @@ contract ReceivableHub {
             createdAt: uint64(block.timestamp),
             settledAt: 0,
             status: STATUS_ACTIVE,
-            tradeHash: tradeHash
+            tradeHash: tradeHash,
+            parentId: 0
         });
 
         coreOutstanding[msg.sender] = nextOutstanding;
@@ -290,6 +349,8 @@ contract ReceivableHub {
         if (voucher.id == 0) revert VoucherNotFound();
         if (voucher.status != STATUS_ACTIVE) revert InvalidStatus();
         if (msg.sender != voucher.holder) revert NotHolder();
+        // 转出方同样必须处于开户、KYC 通过、未冻结且角色为供应商的状态
+        _requireActive(msg.sender, ROLE_SUPPLIER);
         // 已到期的凭证不允许再流转：此时核心企业能否兑付已经明朗，
         // 若仍可转让，原持有人可在违约前把风险转嫁给上游供应商。
         if (block.timestamp >= voucher.maturity) revert VoucherMatured();
@@ -316,7 +377,8 @@ contract ReceivableHub {
                 createdAt: uint64(block.timestamp),
                 settledAt: 0,
                 status: STATUS_ACTIVE,
-                tradeHash: voucher.tradeHash
+                tradeHash: voucher.tradeHash,
+                parentId: voucherId
             });
         }
 
@@ -325,62 +387,123 @@ contract ReceivableHub {
     }
 
     // ---------------------------------------------------------------
-    // 3. 银行 / 保理商贴现
+    // 3. 持有人发起贴现申请 → 银行凭订单执行
     // ---------------------------------------------------------------
 
     /**
-     * @notice 银行按核心企业风险定价贴现买入凭证（可部分贴现）
-     * @dev 贴现款 = 面值 - 面值 × 年化贴现率 × 剩余时间 / 一年
+     * @notice 凭证持有人发起一次性贴现申请，指定银行、金额、最低实收与截止时间
+     * @dev 未经持有人授权，银行无法自行发起贴现；订单与当前持有人、凭证状态绑定。
      */
-    function discountVoucher(uint256 voucherId, uint256 amount)
-        external
-        nonReentrant
-        returns (uint256 newVoucherId)
-    {
+    function requestDiscount(
+        uint256 voucherId,
+        address bank,
+        uint256 amount,
+        uint256 minProceeds,
+        uint64 deadline
+    ) external nonReentrant returns (uint256 orderId) {
         Voucher storage voucher = _vouchers[voucherId];
         if (voucher.id == 0) revert VoucherNotFound();
         if (voucher.status != STATUS_ACTIVE) revert InvalidStatus();
-        _requireActive(msg.sender, ROLE_BANK);
-        if (msg.sender == voucher.holder) revert SelfDiscount();
+        _requireActive(msg.sender, ROLE_SUPPLIER);
+        if (msg.sender != voucher.holder) revert NotHolder();
+        _requireActive(bank, ROLE_BANK);
         if (amount == 0 || amount > voucher.amount) revert InvalidAmount();
+        if (block.timestamp >= voucher.maturity) revert VoucherMatured();
+        if (uint256(deadline) <= block.timestamp) revert OrderExpired(deadline);
+
+        uint256 rate = discountRateBps[voucher.coreEnterprise];
+        if (rate == 0) revert RateNotSet(voucher.coreEnterprise);
+        uint256 fee = (amount * rate * (uint256(voucher.maturity) - block.timestamp)) / (BPS * YEAR);
+        uint256 proceeds = amount > fee ? amount - fee : 0;
+        if (proceeds < minProceeds) revert MinProceedsNotMet(proceeds, minProceeds);
+
+        orderId = ++discountOrderCount;
+        _discountOrders[orderId] = DiscountOrder({
+            id: orderId,
+            voucherId: voucherId,
+            holder: msg.sender,
+            bank: bank,
+            amount: amount,
+            minProceeds: minProceeds,
+            deadline: deadline,
+            used: false,
+            cancelled: false
+        });
+        emit DiscountRequested(orderId, voucherId, msg.sender, bank, amount, minProceeds, deadline);
+    }
+
+    /// @notice 持有人撤销尚未成交的贴现申请
+    function cancelDiscountRequest(uint256 orderId) external nonReentrant {
+        DiscountOrder storage order = _discountOrders[orderId];
+        if (order.id == 0) revert OrderNotFound();
+        if (msg.sender != order.holder) revert OrderNotHolder();
+        if (order.used) revert OrderUsed();
+        if (order.cancelled) revert OrderCancelled();
+        order.cancelled = true;
+        emit DiscountRequestCancelled(orderId, msg.sender);
+    }
+
+    /**
+     * @notice 银行按持有人签署的订单贴现买入凭证（可部分贴现）
+     * @dev 逐项校验订单持有人、指定银行、金额、最低实收、有效期与凭证当前状态；
+     *      贴现款 = 面值 - 面值 × 年化贴现率 × 剩余时间 / 一年
+     */
+    function discountVoucher(uint256 orderId) external nonReentrant returns (uint256 newVoucherId) {
+        DiscountOrder storage order = _discountOrders[orderId];
+        if (order.id == 0) revert OrderNotFound();
+        if (order.used) revert OrderUsed();
+        if (order.cancelled) revert OrderCancelled();
+        if (msg.sender != order.bank) revert OrderBankMismatch(order.bank, msg.sender);
+        if (block.timestamp > order.deadline) revert OrderExpired(order.deadline);
+
+        Voucher storage voucher = _vouchers[order.voucherId];
+        if (voucher.id == 0) revert VoucherNotFound();
+        if (voucher.status != STATUS_ACTIVE) revert InvalidStatus();
+        _requireActive(msg.sender, ROLE_BANK);
+        _requireActive(order.holder, ROLE_SUPPLIER);
+        if (voucher.holder != order.holder) revert NotHolder();
+        if (order.amount == 0 || order.amount > voucher.amount) revert InvalidAmount();
         if (block.timestamp >= voucher.maturity) revert VoucherMatured();
 
         uint256 rate = discountRateBps[voucher.coreEnterprise];
         if (rate == 0) revert RateNotSet(voucher.coreEnterprise);
         uint256 secondsLeft = uint256(voucher.maturity) - block.timestamp;
-        uint256 fee = (amount * rate * secondsLeft) / (BPS * YEAR);
-        if (fee >= amount) revert InvalidAmount();
-        uint256 proceeds = amount - fee;
+        uint256 fee = (order.amount * rate * secondsLeft) / (BPS * YEAR);
+        if (fee >= order.amount) revert InvalidAmount();
+        uint256 proceeds = order.amount - fee;
+        if (proceeds < order.minProceeds) revert MinProceedsNotMet(proceeds, order.minProceeds);
 
         if (!token.transferFrom(msg.sender, voucher.holder, proceeds)) revert PaymentFailed();
+        order.used = true;
 
-        if (amount == voucher.amount) {
+        if (order.amount == voucher.amount) {
             voucher.holder = msg.sender;
             voucher.status = STATUS_DISCOUNTED;
             newVoucherId = 0;
         } else {
-            uint256 movedGuarantee = (voucher.guarantee * amount) / voucher.amount;
-            voucher.amount -= amount;
+            uint256 movedGuarantee = (voucher.guarantee * order.amount) / voucher.amount;
+            voucher.amount -= order.amount;
             voucher.guarantee -= movedGuarantee;
             newVoucherId = ++voucherCount;
             _vouchers[newVoucherId] = Voucher({
                 id: newVoucherId,
                 coreEnterprise: voucher.coreEnterprise,
                 holder: msg.sender,
-                amount: amount,
+                amount: order.amount,
                 guarantee: movedGuarantee,
                 maturity: voucher.maturity,
                 createdAt: uint64(block.timestamp),
                 settledAt: 0,
                 status: STATUS_DISCOUNTED,
-                tradeHash: voucher.tradeHash
+                tradeHash: voucher.tradeHash,
+                parentId: order.voucherId
             });
         }
 
-        totalDiscounted += amount;
+        totalDiscounted += order.amount;
         totalDiscountProceeds += proceeds;
         totalDiscountFee += fee;
-        emit VoucherDiscounted(voucherId, msg.sender, amount, proceeds, fee, rate);
+        emit VoucherDiscounted(order.voucherId, msg.sender, order.amount, proceeds, fee, rate, orderId);
     }
 
     // ---------------------------------------------------------------
@@ -389,24 +512,36 @@ contract ReceivableHub {
 
     /**
      * @notice 到期后任何人都可触发：先尝试让核心企业付款；
-     *         付款成功则结清并退还保证金；付款失败且已过宽限期则判定违约，
-     *         以保证金向持有人先行赔付，剩余部分记为损失。
-     * @return settled true=正常结清，false=违约赔付
+     *         付款成功则结清并退还保证金；若持有人冻结 / KYC 失效，则核心企业付款进入隔离托管，
+     *         保留债权归属而不误判违约；仅当核心企业自身付款失败且已过宽限期才判定违约。
+     * @return settled true=正常结清或托管待领取，false=违约赔付
      */
     function settleVoucher(uint256 voucherId) external nonReentrant returns (bool settled) {
         Voucher storage voucher = _vouchers[voucherId];
         if (voucher.id == 0) revert VoucherNotFound();
         if (voucher.status != STATUS_ACTIVE && voucher.status != STATUS_DISCOUNTED) revert InvalidStatus();
         if (block.timestamp < voucher.maturity) revert NotMatured();
+        // 全局暂停属于结算通道不可用的临时状态，不能据此认定核心企业违约
+        if (token.paused()) revert PaymentFailed();
 
+        bool holderBlocked = registry.isFrozen(voucher.holder) || !registry.isKyc(voucher.holder);
         bool paid = false;
-        try token.transferFrom(voucher.coreEnterprise, voucher.holder, voucher.amount) returns (bool ok) {
-            paid = ok;
-        } catch {
-            paid = false;
+        bool corePaidToEscrow = false;
+        if (holderBlocked) {
+            try token.transferFrom(voucher.coreEnterprise, address(this), voucher.amount) returns (bool ok) {
+                corePaidToEscrow = ok;
+            } catch {
+                corePaidToEscrow = false;
+            }
+        } else {
+            try token.transferFrom(voucher.coreEnterprise, voucher.holder, voucher.amount) returns (bool ok) {
+                paid = ok;
+            } catch {
+                paid = false;
+            }
         }
 
-        if (paid) {
+        if (paid || corePaidToEscrow) {
             uint256 released = voucher.guarantee;
             if (released > 0) {
                 if (!token.transfer(voucher.coreEnterprise, released)) revert GuaranteeTransferFailed();
@@ -415,17 +550,28 @@ contract ReceivableHub {
             totalGuaranteeLocked -= released;
             totalSettled += voucher.amount;
             voucher.guarantee = 0;
-            voucher.status = STATUS_SETTLED;
+            voucher.status = paid ? STATUS_SETTLED : STATUS_HELD;
             voucher.settledAt = uint64(block.timestamp);
-            emit VoucherSettled(voucherId, voucher.coreEnterprise, voucher.holder, voucher.amount, released);
+            if (corePaidToEscrow) {
+                claimableBalance[voucher.holder] += voucher.amount;
+                emit VoucherHeld(voucherId, voucher.coreEnterprise, voucher.holder, voucher.amount, released);
+            } else {
+                emit VoucherSettled(voucherId, voucher.coreEnterprise, voucher.holder, voucher.amount, released);
+            }
             return true;
         }
 
         if (block.timestamp < uint256(voucher.maturity) + gracePeriod) revert PaymentFailed();
 
         uint256 guaranteePaid = voucher.guarantee;
+        bool holderCanReceive = !registry.isFrozen(voucher.holder) && registry.isKyc(voucher.holder);
         if (guaranteePaid > 0) {
-            if (!token.transfer(voucher.holder, guaranteePaid)) revert GuaranteeTransferFailed();
+            if (holderCanReceive) {
+                if (!token.transfer(voucher.holder, guaranteePaid)) revert GuaranteeTransferFailed();
+            } else {
+                // 冻结 / KYC 失效期间赔付暂存隔离托管，待恢复后由持有人领取
+                claimableBalance[voucher.holder] += guaranteePaid;
+            }
         }
         uint256 loss = voucher.amount - guaranteePaid;
         coreOutstanding[voucher.coreEnterprise] -= voucher.amount;
@@ -440,12 +586,27 @@ contract ReceivableHub {
         return false;
     }
 
+    /// @notice 冻结 / KYC 失效解除后，原持有人领取隔离托管款
+    function claimWithheld() external nonReentrant returns (uint256 amount) {
+        amount = claimableBalance[msg.sender];
+        if (amount == 0) revert NoClaimableBalance();
+        if (registry.isFrozen(msg.sender)) revert AccountFrozen(msg.sender);
+        if (!registry.isKyc(msg.sender)) revert KycRequired(msg.sender);
+        claimableBalance[msg.sender] = 0;
+        if (!token.transfer(msg.sender, amount)) revert PaymentFailed();
+        emit WithheldClaimed(msg.sender, amount);
+    }
+
     // ---------------------------------------------------------------
     // 视图
     // ---------------------------------------------------------------
 
     function voucherOf(uint256 voucherId) external view returns (Voucher memory) {
         return _vouchers[voucherId];
+    }
+
+    function discountOrderOf(uint256 orderId) external view returns (DiscountOrder memory) {
+        return _discountOrders[orderId];
     }
 
     /// @notice 某个地址当前持有的全部凭证 id（含已结清/违约的历史凭证）

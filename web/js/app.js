@@ -20,11 +20,15 @@
   const EVENT_LABELS = {
     ReceivableConfirmed: "核心企业确权",
     VoucherTransferred: "拆分转让",
+    DiscountRequested: "贴现申请",
+    DiscountRequestCancelled: "撤销贴现申请",
     VoucherDiscounted: "银行贴现",
     VoucherSettled: "到期结清",
     VoucherDefaulted: "违约赔付",
+    VoucherHeld: "隔离托管待领取",
+    WithheldClaimed: "托管款领取",
   };
-  const STATUS_CLASS = { 0: "tag info", 1: "tag em", 2: "tag", 3: "tag warn" };
+  const STATUS_CLASS = { 0: "tag info", 1: "tag em", 2: "tag", 3: "tag warn", 4: "tag warn" };
 
   const state = {
     snapshot: null,
@@ -90,6 +94,17 @@
   function memberOf(address) {
     const members = (state.snapshot && state.snapshot.members) || [];
     return members.find((item) => String(item.address).toLowerCase() === String(address).toLowerCase());
+  }
+
+  /** 链时间（来自最新区块），用于到期与订单有效期判断，避免主机时间偏差 */
+  function chainNow() {
+    const chain = state.snapshot && state.snapshot.chain;
+    const t = chain && Number(chain.chainTime);
+    return Number.isFinite(t) && t > 0 ? t : Date.now();
+  }
+
+  function selfBlocked() {
+    return Boolean(state.member && (state.member.frozen || !state.member.kyc));
   }
 
   // ------------------------------------------------------------------ 数据
@@ -236,9 +251,19 @@
           title: `凭证 #${id} 拆分转让`,
           sub: `${labelOf(event.from)} → ${labelOf(event.to)} · ${ccy(event.amount)}${event.newVoucherId ? ` · 新凭证 #${event.newVoucherId}` : ""}`,
         };
+      case "DiscountRequested":
+        return {
+          title: `贴现申请 #${event.orderId}（凭证 #${id}）`,
+          sub: `${labelOf(event.holder)} → ${labelOf(event.bank)} · 申请面值 ${ccy(event.amount)} · 最低实收 ${ccy(event.minProceeds)} · 截止 ${util.time(event.deadline)}`,
+        };
+      case "DiscountRequestCancelled":
+        return {
+          title: `贴现申请 #${event.orderId} 已撤销`,
+          sub: `${labelOf(event.holder)} 撤销了凭证 #${id} 的贴现授权`,
+        };
       case "VoucherDiscounted":
         return {
-          title: `凭证 #${id} 银行贴现`,
+          title: `凭证 #${id} 银行贴现${event.orderId ? `（订单 #${event.orderId}）` : ""}`,
           sub: `${labelOf(event.bank)} · 面值 ${ccy(event.amount)} · 扣息 ${ccy(event.fee)} · 实付 ${ccy(event.proceeds)}`,
         };
       case "VoucherSettled":
@@ -250,6 +275,16 @@
         return {
           title: `凭证 #${id} 违约`,
           sub: `${labelOf(event.coreEnterprise)} 未付款 · 保证金赔付 ${ccy(event.guaranteePaid)} · 损失 ${ccy(event.loss)}`,
+        };
+      case "VoucherHeld":
+        return {
+          title: `凭证 #${id} 隔离托管待领取`,
+          sub: `${labelOf(event.coreEnterprise)} 已付款 ${ccy(event.amount)}，持有人 ${labelOf(event.holder)} 冻结 / KYC 失效，解冻后可领取`,
+        };
+      case "WithheldClaimed":
+        return {
+          title: "隔离托管款已领取",
+          sub: `${labelOf(event.holder)} 领取 ${ccy(event.amount)}`,
         };
       default:
         return { title: event.type || "事件", sub: "" };
@@ -287,11 +322,14 @@
     const actions = [];
     const role = state.member ? Number(state.member.role) : 0;
     const isHolder = String(voucher.holder).toLowerCase() === String(state.account).toLowerCase();
+    const blocked = selfBlocked();
     if (role === ROLE.SUPPLIER && isHolder && voucher.status === 0) {
-      actions.push(`<button class="btn btn-ghost btn-sm" data-act="open-transfer" data-id="${voucher.id}">拆分转让</button>`);
-    }
-    if (role === ROLE.BANK && voucher.status === 0 && !voucher.matured) {
-      actions.push(`<button class="btn btn-primary btn-sm" data-act="open-discount" data-id="${voucher.id}">贴现</button>`);
+      if (blocked) {
+        actions.push(`<span class="tag warn">账户冻结 / 未 KYC，操作已禁用</span>`);
+      } else if (!voucher.matured) {
+        actions.push(`<button class="btn btn-ghost btn-sm" data-act="open-transfer" data-id="${voucher.id}">拆分转让</button>`);
+        actions.push(`<button class="btn btn-primary btn-sm" data-act="open-discount" data-id="${voucher.id}">申请贴现</button>`);
+      }
     }
     if ((voucher.status === 0 || voucher.status === 1) && voucher.matured) {
       actions.push(`<button class="btn btn-lime btn-sm" data-act="settle" data-id="${voucher.id}">到期结算</button>`);
@@ -315,6 +353,7 @@
             <span>保证金 ${ccy(voucher.guarantee)}</span>
             <span>到期 ${util.date(voucher.maturity)}${open ? `（剩 ${voucher.daysLeft} 天）` : ""}</span>
             <span>贸易摘要 ${esc(util.shortHash(voucher.tradeHash))}</span>
+            ${voucher.parentId ? `<span>来源凭证 #${voucher.parentId}</span>` : ""}
           </div>
         </div>
         <div class="order-actions">${voucherActions(voucher)}</div>
@@ -388,7 +427,8 @@
         <div class="card">
           <div class="card-head"><h3>链上状态</h3><span class="kicker">CHAIN</span></div>
           <div class="card-body">
-            <div class="order-row"><div class="order-main"><div class="order-title">区块高度 <span class="tag info">#${snapshot.chain.blockNumber || 0}</span></div><div class="order-sub"><span>chainId ${snapshot.chain.chainId || "—"} · ${esc(snapshot.chain.rpcUrl || "")}</span></div></div></div>
+            <div class="order-row"><div class="order-main"><div class="order-title">区块高度 <span class="tag info">#${snapshot.chain.blockNumber || 0}</span></div><div class="order-sub"><span>chainId ${snapshot.chain.chainId || "—"} · ${esc(snapshot.chain.rpcUrl || "")}</span><span>链时间 ${util.fullTime(snapshot.chain.chainTime || chainNow())}</span></div></div></div>
+            <div class="order-row"><div class="order-main"><div class="order-title">运行模式 <span class="tag ${snapshot.deployment && snapshot.deployment.mode === "production" ? "em" : "info"}">${snapshot.deployment && snapshot.deployment.mode === "production" ? "正式模式" : "本地演示模式"}</span></div><div class="order-sub"><span>${snapshot.deployment && snapshot.deployment.mode === "production" ? "仅各参与方独立钱包签名，页面不持有私钥" : "单节点 Hardhat 本地链 + 公开测试私钥，仅用于教学原型演示"}</span></div></div></div>
             <div class="order-row"><div class="order-main"><div class="order-title">结算币 CCY 流通量 <span class="tag">${ccy(token.totalSupply)}</span></div><div class="order-sub"><span>发行 ${ccy(token.totalIssued)} · 回收 ${ccy(token.totalBurned)}</span></div></div></div>
             <div class="order-row"><div class="order-main"><div class="order-title">储备覆盖率 <span class="tag em">${(Number(token.reserveRatioBps || 0) / 100).toFixed(2)}%</span></div><div class="order-sub"><span>已登记储备 ${ccy(token.reserve)}（1 CCY = 1 元虚拟购买力）</span></div></div></div>
             <div class="order-row"><div class="order-main"><div class="order-title">多签治理 <span class="tag info">${snapshot.governor ? snapshot.governor.threshold : "—"}/${snapshot.governor ? snapshot.governor.signers.length : "—"}</span></div><div class="order-sub"><span>时间锁 ${snapshot.governor ? Math.round(snapshot.governor.delay / 60) : "—"} 分钟 · 提案 ${snapshot.governor ? snapshot.governor.proposalCount : 0} 个</span></div></div></div>
@@ -418,6 +458,56 @@
     return `
       ${pageHead("无法读取链上数据", "请确认本地链与聚合服务已启动。", `<button class="btn btn-primary btn-sm" data-act="refresh">重试</button>`)}
       <div class="card"><div class="card-body">${empty(state.error || "请先运行 npm run start。")}</div></div>`;
+  }
+
+  // ------------------------------------------------------------------ 视图：贴现订单（持有人授权 → 银行执行）
+  function renderDiscountOrders() {
+    if (!state.account) return "";
+    const orders = (state.snapshot && state.snapshot.discountOrders) || [];
+    if (!orders.length) return "";
+    const me = String(state.account || "").toLowerCase();
+    const role = state.member ? Number(state.member.role) : 0;
+    const now = chainNow();
+    const visible = orders
+      .filter((order) => {
+        if (role === ROLE.BANK) return String(order.bank).toLowerCase() === me;
+        if (role === ROLE.SUPPLIER) return String(order.holder).toLowerCase() === me;
+        return order.state === "pending";
+      })
+      .slice()
+      .reverse();
+    if (!visible.length) return "";
+    const STATE_LABEL = { pending: "待执行", used: "已成交", cancelled: "已撤销", expired: "已过期" };
+    const rows = visible
+      .map((order) => {
+        const actions = [];
+        if (role === ROLE.BANK && order.state === "pending" && now <= order.deadline && !selfBlocked()) {
+          actions.push(`<button class="btn btn-primary btn-sm" data-act="execute-order" data-id="${order.id}">执行贴现</button>`);
+        }
+        if (role === ROLE.SUPPLIER && String(order.holder).toLowerCase() === me && order.state === "pending" && !selfBlocked()) {
+          actions.push(`<button class="btn btn-ghost btn-sm" data-act="cancel-order" data-id="${order.id}">撤销申请</button>`);
+        }
+        return `
+          <div class="order-row">
+            <div class="order-main">
+              <div class="order-title">贴现订单 #${order.id} · 凭证 #${order.voucherId} <span class="tag ${order.state === "pending" ? "info" : ""}">${STATE_LABEL[order.state] || order.state}</span></div>
+              <div class="order-sub">
+                <span>持有人 ${esc(order.holderLabel)} → 银行 ${esc(order.bankLabel)}</span>
+                <span>面值 ${ccy(order.amount)}</span>
+                <span>最低实收 ${ccy(order.minProceeds)}</span>
+                <span>截止 ${util.time(order.deadline)}</span>
+              </div>
+            </div>
+            <div class="order-actions">${actions.join("")}</div>
+          </div>`;
+      })
+      .join("");
+    const title = role === ROLE.BANK ? "待执行 / 历史贴现申请（银行工作台）" : "我的贴现申请（持有人授权）";
+    return `
+      <div class="card" style="margin-bottom:18px">
+        <div class="card-head"><h3>${title}</h3><span class="kicker">${visible.length} 笔</span></div>
+        <div class="card-body">${rows}</div>
+      </div>`;
   }
 
   // ------------------------------------------------------------------ 视图：应收凭证
@@ -453,16 +543,21 @@
     const active = vouchers.filter((item) => item.status === 0 && !item.matured);
     let roleHint = "";
     if (state.account) {
-      if (role !== ROLE.CORE && role !== ROLE.SUPPLIER && role !== ROLE.BANK) {
+      if (role === ROLE.BANK) {
+        roleHint = "银行工作台：银行为指定机构，不能未经持有人同意直接贴现。请等待供应商在凭证上发起「申请贴现」，然后在下方「贴现申请」面板中按订单执行；贴现款 = 面值 − 按核心企业风险定价的贴息。";
+      } else if (role === ROLE.CORE) {
+        roleHint = "核心企业工作台：确权应付账款时按保证金比例锁定 20% 备付，到期由核心企业兑付；授信额度与已用余额见「我的」页。";
+      } else if (role === ROLE.SUPPLIER) {
+        roleHint = "供应商工作台：持有凭证可「拆分转让」给上游供应商，或「申请贴现」指定银行与最低实收；银行只能按你签署的订单执行，未经授权不能扣走凭证。";
+      } else {
         roleHint = `当前连接的是「${esc(roleName(role))}」账户（${esc(short(state.account))}），该角色在应收凭证上只读，因此不会出现确权 / 拆分 / 贴现按钮。${
           role === ROLE.ADMIN || role === ROLE.RISK || role === ROLE.AUDITOR
             ? "你可以在「联盟治理」页参与成员管理与多签审批；"
             : ""
         }要操作凭证，请在 MetaMask 中切换到核心企业、供应商或银行账户（演示私钥见操作指南）。`;
-      } else if (role === ROLE.SUPPLIER && !active.some((item) => String(item.holder).toLowerCase() === me)) {
-        roleHint = "当前供应商账户名下没有未到期的未贴现凭证可操作。可在「应收凭证」中切换账户，或等待其他供应商向你拆分转让。";
-      } else if (role === ROLE.BANK && active.length === 0) {
-        roleHint = "当前银行账户没有可贴现的未贴现凭证。";
+      }
+      if (selfBlocked()) {
+        roleHint += " ⚠ 当前账户已被冻结或未通过 KYC，链上转让 / 贴现申请已被禁用。";
       }
     }
 
@@ -473,6 +568,7 @@
         actions
       )}
       ${roleHint ? `<div class="hint-box" style="margin-bottom:14px">${roleHint}</div>` : ""}
+      ${renderDiscountOrders()}
       <div class="toolbar">
         <div class="chip-group">${chips}</div>
       </div>
@@ -503,16 +599,53 @@
     const title = role === ROLE.CORE ? "我确权的凭证" : role === ROLE.BANK ? "我贴现持有的凭证" : "我持有的凭证";
     const list = role === ROLE.CORE ? confirmed : held;
 
+    const stats = (snapshot.stats || {});
+    const orders = (snapshot.discountOrders || []).filter((o) =>
+      role === ROLE.BANK ? String(o.bank).toLowerCase() === me : String(o.holder).toLowerCase() === me
+    );
+    const claimable = Number((state.member && state.member.claimableBalance) || 0);
+    const roleKpis = [];
+    if (role === ROLE.BANK) {
+      const bankPositions = held.filter((v) => v.status === 1);
+      const exposure = bankPositions.reduce((sum, v) => sum + Number(v.amount), 0);
+      roleKpis.push(kpi("贴现持仓", `${bankPositions.length} 张`, `在险敞口 ${ccy(exposure)}`));
+      roleKpis.push(kpi("累计贴息收入", ccy(stats.discountFee || 0), `累计买入 ${ccy(stats.discounted || 0)}`));
+      roleKpis.push(kpi("待执行贴现申请", `${orders.filter((o) => o.state === "pending").length} 笔`, `按订单定价，不能自行发起`));
+    } else if (role === ROLE.CORE) {
+      const depAccounts = (window.CHAINHUB_DEPLOYMENT && window.CHAINHUB_DEPLOYMENT.accounts) || [];
+      const myKey = (depAccounts.find((a) => String(a.address).toLowerCase() === me) || {}).key;
+      const creditLimits = (window.CHAINHUB_DEPLOYMENT && window.CHAINHUB_DEPLOYMENT.params && window.CHAINHUB_DEPLOYMENT.params.creditLimits) || {};
+      const limit = Number(creditLimits[myKey] || 0);
+      const ownOutstanding = confirmed.filter((v) => v.status <= 1).reduce((sum, v) => sum + Number(v.amount), 0);
+      const ownGuarantee = confirmed.filter((v) => v.status <= 1).reduce((sum, v) => sum + Number(v.guarantee), 0);
+      roleKpis.push(kpi("已确权未到期", ccy(ownOutstanding), `全局授信额度参考 ${ccy(limit)}`));
+      roleKpis.push(kpi("锁定保证金", ccy(ownGuarantee), "到期正常兑付后全额退回"));
+    } else if (role === ROLE.SUPPLIER) {
+      const pending = orders.filter((o) => o.state === "pending").length;
+      roleKpis.push(kpi("可融资凭证", `${held.filter((v) => v.status === 0 && !v.matured).length} 张`, "由持有人发起贴现申请"));
+      roleKpis.push(kpi("我的贴现申请", `${pending} 笔待执行`, `累计 ${orders.length} 笔`));
+    } else if (role === ROLE.ADMIN || role === ROLE.RISK || role === ROLE.AUDITOR) {
+      const members = snapshot.members || [];
+      roleKpis.push(kpi("联盟成员", `${members.length} 个`, `冻结 ${members.filter((m) => m.frozen).length} 个`));
+      roleKpis.push(kpi("违约损失", ccy(stats.loss || 0), `保证金锁定 ${ccy(stats.guaranteeLocked || 0)}`));
+    }
+    if (claimable > 0) {
+      roleKpis.push(kpi("隔离托管待领取", ccy(claimable), state.member && state.member.frozen ? "解冻后可领取" : "可立即领取"));
+    }
+
     return `
-      ${pageHead("我的", "当前钱包在联盟中的身份、余额与凭证。", `<button class="btn btn-ghost btn-sm" data-act="refresh">刷新</button>`)}
+      ${pageHead("我的", "当前钱包在联盟中的身份、余额与凭证；不同角色呈现各自的业务指标。", `<button class="btn btn-ghost btn-sm" data-act="refresh">刷新</button>`)}
       <div class="kpi-grid">
         ${kpi("当前身份", roleName(role), state.member ? (state.member.kyc ? "KYC 已通过" : "KYC 未通过") : "")}
         ${kpi("结算币余额", ccy(state.balance), short(state.account))}
         ${kpi("持有凭证", `${held.length} 张`, `面值合计 ${ccy(held.filter((v) => v.status <= 1).reduce((sum, v) => sum + Number(v.amount), 0))}`)}
         ${kpi("冻结状态", state.member && state.member.frozen ? "已冻结" : "正常", state.member ? `开户时间 ${util.date(state.member.openedAt)}` : "")}
+        ${roleKpis.join("")}
       </div>
 
+      ${claimable > 0 && !selfBlocked() ? `<div class="page-actions" style="margin:12px 0"><button class="btn btn-lime btn-sm" data-act="claim-withheld">领取隔离托管款 ${ccy(claimable)}</button></div>` : ""}
       ${role === ROLE.CORE ? `<div class="page-actions" style="margin:12px 0"><button class="btn btn-primary btn-sm" data-act="open-confirm">＋ 确权应收</button></div>` : ""}
+      ${renderDiscountOrders()}
       <div class="card">
         <div class="card-head"><h3>${title}</h3><span class="kicker">${list.length} 张</span></div>
         <div class="card-body">
@@ -559,11 +692,13 @@
             `<button class="btn btn-ghost btn-sm" data-act="member-kyc" data-address="${member.address}" data-value="${member.kyc ? "false" : "true"}">${member.kyc ? "取消 KYC" : "通过 KYC"}</button>`
           );
         }
-        if (admin || risk) {
+        if (admin && member.frozen) {
           actions.push(
-            member.frozen
-              ? `<button class="btn btn-ghost btn-sm" data-act="member-unfreeze" data-address="${member.address}">解冻</button>`
-              : `<button class="btn btn-ghost btn-sm" data-act="member-freeze" data-address="${member.address}">冻结</button>`
+            `<button class="btn btn-ghost btn-sm" data-act="member-unfreeze" data-address="${member.address}">解冻</button>`
+          );
+        } else if (member.canFreeze && !member.frozen) {
+          actions.push(
+            `<button class="btn btn-ghost btn-sm" data-act="member-freeze" data-address="${member.address}">冻结</button>`
           );
         }
         return `
@@ -574,6 +709,7 @@
             <td>${member.kyc ? '<span class="tag em">已通过</span>' : '<span class="tag warn">未通过</span>'}</td>
             <td>${member.frozen ? '<span class="tag warn">已冻结</span>' : '<span class="tag">正常</span>'}</td>
             <td class="mono-cell">${ccy(member.balance)}</td>
+            <td class="mono-cell">${Number(member.claimableBalance || 0) > 0 ? `<span class="tag info">${ccy(member.claimableBalance)}</span>` : "—"}</td>
             <td>${actions.join(" ")}</td>
           </tr>`;
       })
@@ -584,7 +720,7 @@
           .slice()
           .reverse()
           .map((proposal) => {
-            const ready = proposal.approvals >= governor.threshold && Date.now() >= proposal.eta;
+            const ready = proposal.approvals >= governor.threshold && proposal.eta > 0 && chainNow() >= proposal.eta;
             const status = proposal.executed
               ? '<span class="tag em">已执行</span>'
               : proposal.cancelled
@@ -608,7 +744,7 @@
                   <div class="order-sub">
                     <span>${esc(describeProposal(proposal))}</span>
                     <span>已审批 ${proposal.approvals}/${governor.threshold}</span>
-                    <span>可执行时间 ${util.time(proposal.eta)}</span>
+                    <span>审批达标后可执行 ${util.time(proposal.eta)}</span>
                   </div>
                 </div>
                 <div class="order-actions">${buttons.join("")}</div>
@@ -620,14 +756,14 @@
     return `
       ${pageHead(
         "联盟治理",
-        "成员准入与风控参数变更不靠单人拍板：2/3 多签 + 时间锁，提案与执行全部在链上留痕。",
+        "成员准入与风控参数变更不靠单人拍板：2/3 多签 + 审批达标后起算的时间锁，提案与执行全部在链上留痕。",
         admin ? `<button class="btn btn-primary btn-sm" data-act="open-account">＋ 开立成员</button>` : ""
       )}
       <div class="card">
         <div class="card-head"><h3>联盟成员</h3><span class="kicker">${members.length} 个</span></div>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>名称</th><th>地址</th><th>角色</th><th>KYC</th><th>状态</th><th>结算币余额</th><th>操作</th></tr></thead>
+            <thead><tr><th>名称</th><th>地址</th><th>角色</th><th>KYC</th><th>状态</th><th>结算币余额</th><th>隔离托管待领取</th><th>操作</th></tr></thead>
             <tbody>${rows}</tbody>
           </table>
         </div>
@@ -757,7 +893,17 @@
             <div class="order-row"><div class="order-main"><div class="order-title">核心企业</div><div class="order-sub"><span>确权应付账款、锁定保证金、到期付款</span></div></div></div>
             <div class="order-row"><div class="order-main"><div class="order-title">供应商（多级）</div><div class="order-sub"><span>持有凭证、拆分转让、向银行贴现、到期收款</span></div></div></div>
             <div class="order-row"><div class="order-main"><div class="order-title">银行 / 保理商</div><div class="order-sub"><span>按核心企业风险与剩余期限定价贴现，到期收款</span></div></div></div>
-            <div class="order-row"><div class="order-main"><div class="order-title">联盟管理员 / 风控 / 审计 / 监管</div><div class="order-sub"><span>开户与 KYC、冻结、多签治理、只读监管视图</span></div></div></div>
+            <div class="order-row"><div class="order-main"><div class="order-title">联盟管理员 / 风控 / 审计 / 监管</div><div class="order-sub"><span>开户与 KYC、冻结（仅风控/管理员）、多签治理、只读监管视图</span></div></div></div>
+          </div>
+        </div>
+      </div>
+      <div class="card" style="margin-top:18px">
+        <div class="card-head"><h3>运行模式与信任边界</h3><span class="kicker">TRUST BOUNDARY</span></div>
+        <div class="card-body">
+          <div class="hint-box">
+            <p><strong>当前定位：基于本地 EVM 开发链的多方应收账款 DApp 原型。</strong>默认演示模式运行单节点 Hardhat 链（chainId 31337），使用公开测试私钥实现毫秒级签名；接口 <code>/api/deployment</code> 仅输出白名单字段，不含私钥。正式模式可设置 <code>CHAINHUB_MODE=production</code>，页面不加载演示私钥，全部写操作由各参与方独立钱包签名。</p>
+            <p style="margin-top:8px"><strong>尚未证明的部分：</strong>单节点演示不等于多方独立维护节点或共识容错；真实分权需部署 4 个验证节点的 Besu QBFT 联盟链（分别由核心企业、两家银行、独立机构维护）或公开测试网，并让多签私钥由不同组织分别保管。</p>
+            <p style="margin-top:8px"><strong>链下信任仍然重要：</strong>「应收账款已在链上登记」不自动等于链下债权有效、贸易单据真实、储备真实或一定能兑付。KYC、储备登记与发票核验仍依赖受信任的链下机构；本系统排除的是「同一张已上链凭证被重复贴现」和「单方篡改持有人与流转记录」，不能承诺技术上彻底消除一切重复融资。</p>
           </div>
         </div>
       </div>`;
@@ -855,6 +1001,14 @@
       .join("");
   }
 
+  function bankOptions() {
+    const members = (state.snapshot && state.snapshot.members) || [];
+    return members
+      .filter((item) => Number(item.role) === ROLE.BANK && item.kyc && !item.frozen)
+      .map((item) => `<option value="${item.address}">${esc(item.label)}（${esc(short(item.address))}）</option>`)
+      .join("");
+  }
+
   function coreOptions() {
     const members = (state.snapshot && state.snapshot.members) || [];
     return members
@@ -876,12 +1030,12 @@
   function openConfirmModal() {
     openModal(`
       <div class="modal-head"><h3>确权应收</h3><button class="icon-btn" data-act="close-modal">✕</button></div>
-      <p class="hint-box">确权会生成一张唯一编号的应收凭证，并按 ${Number((window.CHAINHUB_DEPLOYMENT && window.CHAINHUB_DEPLOYMENT.params && window.CHAINHUB_DEPLOYMENT.params.guaranteeRatioBps) || 2000) / 100}% 比例从你的账户锁定保证金。</p>
+      <p class="hint-box">确权会生成一张唯一编号的应收凭证，并按 ${Number((window.CHAINHUB_DEPLOYMENT && window.CHAINHUB_DEPLOYMENT.params && window.CHAINHUB_DEPLOYMENT.params.guaranteeRatioBps) || 2000) / 100}% 比例从你的账户锁定保证金。<strong>贸易摘要须为发票 / 应收明细级唯一编号</strong>，同一核心企业下不可重复登记，用于防止同一笔基础应收被重复确权融资。</p>
       <div class="form-grid">
         <label class="field"><span>供应商</span><select id="cfSupplier">${supplierOptions()}</select></label>
         <label class="field"><span>确权金额（CCY）</span><input id="cfAmount" type="number" min="1" step="1" value="100000" /></label>
         <label class="field"><span>到期日</span><input id="cfMaturity" type="date" min="${localDate(1)}" value="${defaultMaturity(90)}" /></label>
-        <label class="field"><span>贸易合同摘要（写入链上 tradeHash）</span><input id="cfHash" type="text" value="HT-${Date.now().toString().slice(-8)}" /></label>
+        <label class="field"><span>发票 / 应收明细唯一编号（写入链上 tradeHash）</span><input id="cfHash" type="text" value="INV-${Date.now().toString().slice(-8)}" /></label>
       </div>
       <div class="form-actions"><button class="btn btn-primary" data-act="submit-confirm">确认确权</button><button class="btn btn-ghost" data-act="close-modal">取消</button></div>`);
   }
@@ -903,13 +1057,16 @@
     const voucher = (state.snapshot.vouchers || []).find((item) => Number(item.id) === Number(id));
     if (!voucher) return;
     openModal(`
-      <div class="modal-head"><h3>银行贴现 · 凭证 #${voucher.id}</h3><button class="icon-btn" data-act="close-modal">✕</button></div>
-      <p class="hint-box">核心企业 ${esc(voucher.coreLabel)}，剩余期限 ${voucher.daysLeft} 天。贴现款 = 面值 − 面值 × 年化贴现率 × 剩余时间 / 一年。</p>
+      <div class="modal-head"><h3>申请贴现 · 凭证 #${voucher.id}</h3><button class="icon-btn" data-act="close-modal">✕</button></div>
+      <p class="hint-box">核心企业 ${esc(voucher.coreLabel)}，剩余期限 ${voucher.daysLeft} 天。由你发起贴现订单并指定银行、金额与最低实收；银行只能按订单执行，未经持有人授权不能自行贴现。</p>
       <div class="form-grid">
+        <label class="field"><span>指定银行</span><select id="dfBank">${bankOptions()}</select></label>
         <label class="field"><span>贴现金额（CCY）</span><input id="dfAmount" type="number" min="0.01" step="0.01" max="${voucher.amount}" value="${voucher.amount}" data-id="${voucher.id}" /></label>
-        <div class="field"><span>试算</span><div id="dfPreview" class="hint-box">计算中…</div></div>
+        <label class="field"><span>最低实收（CCY，防止利率变动或滑点）</span><input id="dfMinProceeds" type="number" min="0" step="0.01" value="0" data-auto="1" /></label>
+        <label class="field"><span>订单有效期（天）</span><input id="dfDeadline" type="number" min="1" max="30" step="1" value="7" /></label>
+        <div class="field"><span>当前试算</span><div id="dfPreview" class="hint-box">计算中…</div></div>
       </div>
-      <div class="form-actions"><button class="btn btn-primary" data-act="submit-discount" data-id="${voucher.id}">确认贴现</button><button class="btn btn-ghost" data-act="close-modal">取消</button></div>`);
+      <div class="form-actions"><button class="btn btn-primary" data-act="submit-discount" data-id="${voucher.id}">提交贴现申请</button><button class="btn btn-ghost" data-act="close-modal">取消</button></div>`);
     updateDiscountPreview(voucher.id);
   }
 
@@ -917,6 +1074,7 @@
     const voucher = (state.snapshot.vouchers || []).find((item) => Number(item.id) === Number(id));
     const input = $("dfAmount");
     const target = $("dfPreview");
+    const minInput = $("dfMinProceeds");
     if (!voucher || !input || !target) return;
     const amount = Number(input.value || 0);
     if (!(amount > 0)) {
@@ -925,10 +1083,22 @@
     }
     try {
       const preview = await window.Chain.previewDiscount(voucher.coreEnterprise, amount, voucher.maturity);
-      target.innerHTML = `扣息 <strong>${ccy(preview.fee)}</strong>，实付 <strong>${ccy(preview.proceeds)}</strong>`;
+      target.innerHTML = `扣息 <strong>${ccy(preview.fee)}</strong>，当前实付 <strong>${ccy(preview.proceeds)}</strong>`;
+      if (minInput && minInput.dataset.auto === "1") {
+        minInput.value = String(Number(preview.proceeds.toFixed(2)));
+      }
     } catch {
       target.textContent = "试算失败";
     }
+  }
+
+  function openExecuteOrderModal(orderId) {
+    const order = ((state.snapshot && state.snapshot.discountOrders) || []).find((item) => Number(item.id) === Number(orderId));
+    if (!order) return;
+    openModal(`
+      <div class="modal-head"><h3>执行贴现订单 #${order.id}</h3><button class="icon-btn" data-act="close-modal">✕</button></div>
+      <p class="hint-box">凭证 #${order.voucherId} ｜ 持有人 ${esc(order.holderLabel)} → 银行 ${esc(order.bankLabel)}<br>订单面值 ${ccy(order.amount)}，持有人要求最低实收 ${ccy(order.minProceeds)}，截止 ${util.time(order.deadline)}（链时间）。</p>
+      <div class="form-actions"><button class="btn btn-primary" data-act="submit-execute-order" data-id="${order.id}">按订单付款并完成贴现</button><button class="btn btn-ghost" data-act="close-modal">取消</button></div>`);
   }
 
   function openAccountModal() {
@@ -1125,6 +1295,8 @@
         return openTransferModal(id);
       case "open-discount":
         return openDiscountModal(id);
+      case "execute-order":
+        return openExecuteOrderModal(id);
       case "open-account":
         return openAccountModal();
       case "open-propose-rate":
@@ -1135,33 +1307,49 @@
         return openProposeLimitModal();
       case "submit-confirm": {
         const supplier = $("cfSupplier").value;
-        const amount = Number($("cfAmount").value);
+        const amountText = $("cfAmount").value;
+        const amount = Number(amountText);
         const dateValue = $("cfMaturity").value;
-        const hash = $("cfHash").value;
-        if (!supplier || !(amount > 0) || !dateValue) return toast("请填写完整的确权信息", "error");
+        const hash = $("cfHash").value.trim();
+        if (!supplier || !(amount > 0) || !dateValue || !hash) return toast("请填写完整的确权信息", "error");
         const maturityMs = new Date(`${dateValue}T12:00:00`).getTime();
-        if (!(maturityMs > Date.now())) return toast("到期日必须晚于今天", "error");
+        if (!(maturityMs > chainNow())) return toast("到期日必须晚于链上当前时间", "error");
         return runAction(
-          () => window.Chain.confirmReceivable(supplier, amount, maturityMs, hash),
+          () => window.Chain.confirmReceivable(supplier, amountText, maturityMs, hash),
           `确权 ${util.amount(amount)} CCY 已上链`
         );
       }
       case "submit-transfer": {
         const to = $("tfTo").value;
-        const amount = Number($("tfAmount").value);
-        if (!to || !(amount > 0)) return toast("请填写受让方与金额", "error");
+        const amountText = $("tfAmount").value;
+        if (!to || !(Number(amountText) > 0)) return toast("请填写受让方与金额", "error");
         return runAction(
-          () => window.Chain.transferVoucher(Number(id), to, amount),
-          `凭证 #${id} 已转让 ${util.amount(amount)} CCY`
+          () => window.Chain.transferVoucher(Number(id), to, amountText),
+          `凭证 #${id} 已转让 ${util.amount(amountText)} CCY`
         );
       }
       case "submit-discount": {
-        const amount = Number($("dfAmount").value);
-        if (!(amount > 0)) return toast("请填写贴现金额", "error");
+        const bank = $("dfBank").value;
+        const amountText = $("dfAmount").value;
+        const minProceedsText = $("dfMinProceeds").value || "0";
+        const days = Math.max(1, Math.min(30, Number($("dfDeadline").value) || 7));
+        if (!bank || !(Number(amountText) > 0)) return toast("请填写银行与贴现金额", "error");
         return runAction(
-          () => window.Chain.discountVoucher(Number(id), amount),
-          `凭证 #${id} 已贴现 ${util.amount(amount)} CCY`
+          () => window.Chain.requestDiscount(Number(id), bank, amountText, minProceedsText, days),
+          `凭证 #${id} 贴现申请已提交，等待 ${bank ? labelOf(bank) : "银行"} 按订单执行`
         );
+      }
+      case "submit-execute-order": {
+        return runAction(
+          () => window.Chain.discountVoucher(Number(id)),
+          `贴现订单 #${id} 已成交`
+        );
+      }
+      case "cancel-order": {
+        return runAction(() => window.Chain.cancelDiscountRequest(Number(id)), `贴现申请 #${id} 已撤销`);
+      }
+      case "claim-withheld": {
+        return runAction(() => window.Chain.claimWithheld(), "隔离托管款已领取");
       }
       case "settle":
         return runAction(() => window.Chain.settleVoucher(Number(id)), `凭证 #${id} 已触发到期结算`);

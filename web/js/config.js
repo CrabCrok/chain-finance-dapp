@@ -34,9 +34,16 @@ window.APP_UTIL = {
   pct(value, digits = 2) {
     return `${(Number(value || 0) * 100).toFixed(digits)}%`;
   },
+  /** 统一解析 ISO 字符串、毫秒时间戳或 Date；无效值返回 null，绝不显示 Invalid Date */
+  toDate(value) {
+    if (!value) return null;
+    const parsed = typeof value === "number" ? new Date(value) : new Date(value);
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
+  },
   time(ms) {
-    if (!ms) return "—";
-    return new Date(Number(ms)).toLocaleString("zh-CN", {
+    const date = this.toDate(ms);
+    if (!date) return "—";
+    return date.toLocaleString("zh-CN", {
       month: "2-digit",
       day: "2-digit",
       hour: "2-digit",
@@ -45,12 +52,14 @@ window.APP_UTIL = {
     });
   },
   date(ms) {
-    if (!ms) return "—";
-    return new Date(Number(ms)).toLocaleDateString("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit" });
+    const date = this.toDate(ms);
+    if (!date) return "—";
+    return date.toLocaleDateString("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit" });
   },
   fullTime(ms) {
-    if (!ms) return "—";
-    return new Date(Number(ms)).toLocaleString("zh-CN", { hour12: false });
+    const date = this.toDate(ms);
+    if (!date) return "—";
+    return date.toLocaleString("zh-CN", { hour12: false });
   },
   escape(text) {
     return String(text === undefined || text === null ? "" : text)

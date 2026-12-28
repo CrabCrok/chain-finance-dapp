@@ -135,6 +135,7 @@ async function handleApi(req, res, pathname, searchParams) {
     const reports = store.listReports();
     sendJson(res, 200, {
       ok: true,
+      mode: config.mode,
       server: {
         time: new Date().toISOString(),
         uptimeSec: Math.round((Date.now() - STARTED_AT) / 1000),
@@ -181,7 +182,26 @@ async function handleApi(req, res, pathname, searchParams) {
   if (pathname === "/api/deployment" && req.method === "GET") {
     try {
       const file = path.join(config.root, config.chain.deploymentFile);
-      sendJson(res, 200, JSON.parse(fs.readFileSync(file, "utf8")));
+      const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+      // 白名单输出：部署清单中的本地演示私钥绝不通过 HTTP 接口暴露
+      sendJson(res, 200, {
+        mode: raw.mode || "demo",
+        network: raw.network,
+        chainId: raw.chainId,
+        rpcUrl: raw.rpcUrl,
+        deployedAt: raw.deployedAt,
+        deployedBlock: raw.deployedBlock,
+        contracts: raw.contracts,
+        params: raw.params,
+        accounts: (raw.accounts || []).map((account) => ({
+          key: account.key,
+          label: account.label,
+          address: account.address,
+          role: account.role,
+          kyc: account.kyc,
+          initialFund: account.initialFund,
+        })),
+      });
     } catch (error) {
       sendJson(res, 404, { error: `尚未部署合约：${error.message}` });
     }

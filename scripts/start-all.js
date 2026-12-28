@@ -1,27 +1,31 @@
 #!/usr/bin/env node
 /**
- * 一键启动：本地链 → 部署合约 → 播种演示数据 → 聚合服务 → 终端区块观察器 → 打开浏览器
+ * 一键启动：本地链 → 校验/部署合约 → 播种演示数据 → 聚合服务 → 终端区块观察器 → 打开浏览器
  *
  * 用法：
- *   npm run start               完整流程
- *   npm run start -- --no-seed  不播种演示数据（保留自己造的数据）
- *   npm run start -- --no-open  不自动打开浏览器
- *   npm run start -- --fresh    强制新起一条链（端口被占则直接报错，不会误杀进程）
+ *   npm run start                恢复服务（默认）：复用现有链与部署，不重复部署，不改动业务数据
+ *   npm run start -- --reset     重置演示：显式重新部署合约并重新播种（需先关闭旧聚合服务）
+ *   npm run start -- --fresh     强制新起一条链（端口被占则直接报错，不会误杀进程）
+ *   npm run start -- --no-seed   重置时不播种演示数据
+ *   npm run start -- --no-open   不自动打开浏览器
  *
  * 设计原则：
- * - 幂等：检测到 8545 已有链、8787 已有服务时复用而不是重复启动；
- * - 可中断：Ctrl+C 时只关闭本脚本启动的子进程，不影响用户自己开的终端；
- * - 零依赖：只用 Node 内置模块和 fetch。
+ * - 显式区分「恢复服务」与「重置演示」，避免重复部署后 8787 仍在索引旧合约地址；
+ * - 恢复时核验 chainId、合约字节码与 Hub 的 registry/token/governor 绑定关系；
+ * - 可中断：Ctrl+C 时只关闭本脚本启动的子进程，不影响用户自己开的终端。
  */
 const { spawn } = require("child_process");
+const fs = require("fs");
 const path = require("path");
 const http = require("http");
+const { ethers } = require("ethers");
 
 const ROOT = path.join(__dirname, "..");
 const RPC_URL = process.env.RPC_URL || "http://127.0.0.1:8545";
 const args = process.argv.slice(2);
 const FLAGS = {
   fresh: args.includes("--fresh"),
+  reset: args.includes("--reset"),
   seed: !args.includes("--no-seed"),
   open: !args.includes("--no-open"),
 };
@@ -130,6 +134,99 @@ function rpcAlive(timeoutMs = 1500) {
   });
 }
 
+/** 通用 JSON-RPC 调用，用于核验部署清单与链上真实状态 */
+function rpc(method, params = [], timeoutMs = 2000) {
+  return new Promise((resolve, reject) => {
+    const payload = JSON.stringify({ jsonrpc: "2.0", id: Date.now(), method, params });
+    const request = http.request(
+      RPC_URL,
+      { method: "POST", headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload) }, timeout: timeoutMs },
+      (response) => {
+        let body = "";
+        response.on("data", (chunk) => (body += chunk));
+        response.on("end", () => {
+          try {
+            const parsed = JSON.parse(body);
+            if (parsed.error) reject(new Error(parsed.error.message));
+            else resolve(parsed.result);
+          } catch (error) {
+            reject(error);
+          }
+        });
+      }
+    );
+    request.on("timeout", () => {
+      request.destroy();
+      reject(new Error("RPC 超时"));
+    });
+    request.on("error", reject);
+    request.end(payload);
+  });
+}
+
+/** 核验部署清单与当前链是否一致：chainId、合约字节码、Hub 绑定关系 */
+async function verifyDeployment() {
+  const file = path.join(ROOT, "deployments", "core.json");
+  let deployment;
+  try {
+    deployment = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (error) {
+    return { ok: false, reason: `无法读取部署清单：${error.message}` };
+  }
+  const chainId = Number(await rpc("eth_chainId", []));
+  if (chainId !== Number(deployment.chainId)) {
+    return { ok: false, reason: `chainId 不一致（清单 ${deployment.chainId} / 链上 ${chainId}）` };
+  }
+  for (const [name, address] of Object.entries(deployment.contracts || {})) {
+    const code = await rpc("eth_getCode", [address, "latest"]);
+    if (!code || code === "0x") {
+      return { ok: false, reason: `合约 ${name}（${address}）在链上不存在` };
+    }
+  }
+  for (const [signature, key] of [
+    ["registry()", "registry"],
+    ["token()", "token"],
+    ["governor()", "governor"],
+  ]) {
+    const selector = ethers.id(signature).slice(0, 10);
+    const result = await rpc("eth_call", [{ to: deployment.contracts.hub, data: selector }, "latest"]);
+    // eth_call 返回 32 字节 ABI 编码，地址在末 20 字节
+    const returned = "0x" + String(result || "").slice(-40).toLowerCase();
+    const expected = String(deployment.contracts[key]).toLowerCase();
+    if (returned !== expected) {
+      return { ok: false, reason: `ReceivableHub.${key} 指向的合约与部署清单不一致（${returned} ≠ ${expected}）` };
+    }
+  }
+  return { ok: true, deployment };
+}
+
+/** 核验 8787 在线服务正在索引的合约与部署清单一致 */
+async function verifyRunningService(port, hubAddress) {
+  return new Promise((resolve) => {
+    const request = http.get(
+      { host: "127.0.0.1", port, path: "/api/health", timeout: 1500 },
+      (response) => {
+        let body = "";
+        response.on("data", (chunk) => (body += chunk));
+        response.on("end", () => {
+          try {
+            const health = JSON.parse(body);
+            const active = health && health.deployment && health.deployment.hub;
+            resolve({ ok: Boolean(active && String(active).toLowerCase() === String(hubAddress).toLowerCase()), active });
+          } catch {
+            resolve({ ok: false, active: null });
+          }
+        });
+      }
+    );
+    request.on("timeout", () => {
+      request.destroy();
+      resolve({ ok: false, active: null });
+    });
+    request.on("error", () => resolve({ ok: false, active: null }));
+  });
+}
+
 function portAlive(port, timeoutMs = 1200) {
   return new Promise((resolve) => {
     const request = http.request(
@@ -214,27 +311,45 @@ async function main() {
     log(`本地链已就绪（${RPC_URL}）`);
   }
 
-  // 2) 部署合约（每次启动都重新部署，保证地址与 ABI 一致）
-  log("编译并部署链易融联盟合约…");
-  await runOnce("npx", ["hardhat", "compile"], { quiet: keepTaskLine });
-  await runOnce("npx", ["hardhat", "run", "scripts/deploy.js", "--network", "localhost"], {
-    quiet: keepTaskLine,
-  });
+  // 2) 部署决策：默认复用已核验的部署；仅 --reset / --fresh 才重新部署
+  const check = await verifyDeployment();
+  if (FLAGS.reset || FLAGS.fresh || !chainUp) {
+    log("编译并部署链易融联盟合约…");
+    await runOnce("npx", ["hardhat", "compile"], { quiet: keepTaskLine });
+    await runOnce("npx", ["hardhat", "run", "scripts/deploy.js", "--network", "localhost"], {
+      quiet: keepTaskLine,
+    });
+  } else if (check.ok) {
+    log(`复用已有部署（Hub ${check.deployment.contracts.hub}），不重复部署、不改动链上数据`);
+  } else {
+    throw new Error(`现有部署与链不一致：${check.reason}。如需重置演示，请先关闭旧服务后运行 npm run start -- --reset。`);
+  }
 
-  // 3) 播种演示数据
-  if (FLAGS.seed) {
-    log("写入演示数据（确权 / 拆分 / 贴现 / 结清 / 违约）…");
+  // 3) 播种演示数据（仅在重新部署后执行）
+  const justDeployed = FLAGS.reset || FLAGS.fresh || !chainUp;
+  if (justDeployed && FLAGS.seed) {
+    log("写入演示数据（确权 / 拆分 / 贴现申请 / 结清 / 违约）…");
     await runOnce("npx", ["hardhat", "run", "scripts/seed.js", "--network", "localhost"], {
       quiet: keepTaskLine,
     });
-  } else {
+  } else if (justDeployed) {
     log("已跳过播种（--no-seed）");
   }
 
-  // 4) 聚合服务
+  // 4) 聚合服务：在线服务必须与当前部署清单指向同一 Hub，避免前端连新合约、服务索引旧合约
   const port = Number(process.env.PORT || 8787);
+  const updated = await verifyDeployment();
+  if (!updated.ok) throw new Error(`部署核验失败：${updated.reason}`);
+  const hubAddress = updated.deployment.contracts.hub;
   if (await portAlive(port)) {
-    log(`端口 ${port} 已有服务在运行，直接复用（如需重启请先关闭旧进程）`);
+    const service = await verifyRunningService(port, hubAddress);
+    if (service.ok) {
+      log(`端口 ${port} 已有服务在运行且索引地址一致，直接复用`);
+    } else {
+      throw new Error(
+        `端口 ${port} 的旧服务正在索引 ${service.active || "未知"}，与当前 Hub ${hubAddress} 不一致。请先执行「停止链易融.bat」关闭旧服务后重新启动。`
+      );
+    }
   } else {
     log(`启动聚合服务（端口 ${port}）…`);
     spawnChild("node", ["server/server.js"]);

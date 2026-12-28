@@ -23,6 +23,8 @@ async function generateReport({ config, index, now = new Date(), dateText = null
   const snapshot = index
     ? index.snapshot()
     : { chain: {}, stats: {}, vouchers: [], events: [], members: [] };
+  // 日报统计基于完整事件持久化缓存，不受快照仅输出最近 300 条的限制
+  const reportEvents = index && typeof index.allEvents === "function" ? index.allEvents() : snapshot.events || [];
   const previous = store.previousReport(window.date);
 
   const input = {
@@ -38,7 +40,7 @@ async function generateReport({ config, index, now = new Date(), dateText = null
       chainId: snapshot.chain.chainId,
       blockNumber: snapshot.chain.blockNumber,
     },
-    events: snapshot.events || [],
+    events: reportEvents,
     vouchers: snapshot.vouchers || [],
     stats: snapshot.stats || {},
     members: snapshot.members || [],

@@ -134,7 +134,7 @@
     metrics.totalLoss = number(stats.loss);
     metrics.guaranteeLocked = number(stats.guaranteeLocked);
     metrics.voucherCount = number(stats.vouchers);
-    metrics.discountFeeTotal = number(stats.discounted);
+    metrics.discountFeeTotal = number(stats.discountFee);
     metrics.defaultRate = number(stats.confirmed) > 0 ? number(stats.defaulted) / number(stats.confirmed) : 0;
     metrics.concentration = concentration;
     metrics.topCoreAddress = topCore.address;

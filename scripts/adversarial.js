@@ -116,6 +116,7 @@ async function main() {
   const s1 = walletOf("s1");
   const s2 = walletOf("s2");
   const core1 = walletOf("core1");
+  const bank1 = walletOf("bank1");
   const admin = walletOf("admin");
   const latest = await provider.getBlock("latest");
   const maturity = BigInt(latest.timestamp) + 30n * 86400n;
@@ -127,8 +128,8 @@ async function main() {
   blocked += (await tryCall("非持有人转让凭证 #1", () =>
     hub.connect(s2).transferVoucher.staticCall(1, s2.address, ethers.parseEther("1"))
   )) ? 1 : 0;
-  blocked += (await tryCall("供应商冒充银行贴现凭证 #1", () =>
-    hub.connect(s1).discountVoucher.staticCall(1, ethers.parseEther("1"))
+  blocked += (await tryCall("银行未经持有人申请直接贴现", () =>
+    hub.connect(bank1).discountVoucher.staticCall(1)
   )) ? 1 : 0;
   blocked += (await tryCall("管理员绕过治理直接改贴现率", () =>
     hub.connect(admin).setDiscountRate.staticCall(core1.address, 800)

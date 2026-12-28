@@ -26,6 +26,9 @@ contract ChainYuan {
     IAccessRegistryView public immutable registry;
     address public admin;
     address public reserveAccount;
+    /// @notice 保证金托管合约地址；开启保护后任何回收路径不得销毁该地址余额
+    address public custodyAccount;
+    bool public custodyProtected;
 
     uint256 public totalSupply;
     uint256 public totalIssued;
@@ -44,6 +47,7 @@ contract ChainYuan {
     event Redeemed(address indexed from, uint256 amount, uint256 newSupply);
     event ReserveUpdated(uint256 previousReserve, uint256 newReserve);
     event ReserveAccountUpdated(address indexed previousAccount, address indexed newAccount);
+    event CustodyAccountUpdated(address indexed account, bool protected);
     event Paused(address indexed by);
     event Unpaused(address indexed by);
     event KycRequirementUpdated(bool required);
@@ -59,6 +63,7 @@ contract ChainYuan {
     error AccountIsFrozen(address account);
     error KycRequired(address account);
     error SameAdmin();
+    error CustodyProtected(address account);
 
     modifier onlyAdmin() {
         if (msg.sender != admin) revert NotAdmin();
@@ -119,8 +124,19 @@ contract ChainYuan {
         return totalSupply;
     }
 
-    /// @notice 回收兑付：从持有人销毁等额货币（法币由链下托管账户退出）
-    function redeem(address from, uint256 amount) external onlyAdmin whenNotPaused returns (uint256) {
+    /**
+     * @notice 回收兑付：由持有人自行提交，或经持有人 ERC20 授权后代提交（法币由链下托管账户退出）
+     * @dev 管理员不再能单方面销毁任意账户余额；保证金托管专户余额在开启保护后不可被回收。
+     */
+    function redeem(address from, uint256 amount) external whenNotPaused returns (uint256) {
+        if (msg.sender != from) {
+            uint256 allowed = allowance[from][msg.sender];
+            if (allowed != type(uint256).max) {
+                if (allowed < amount) revert InsufficientAllowance(allowed, amount);
+                allowance[from][msg.sender] = allowed - amount;
+            }
+        }
+        if (custodyProtected && from == custodyAccount) revert CustodyProtected(from);
         _burn(from, amount);
         totalBurned += amount;
         emit Redeemed(from, amount, totalSupply);
@@ -138,6 +154,14 @@ contract ChainYuan {
         if (newAccount == address(0)) revert ZeroAddress();
         emit ReserveAccountUpdated(reserveAccount, newAccount);
         reserveAccount = newAccount;
+    }
+
+    /// @notice 登记保证金托管专户并开启保护，防止回收操作侵占锁定保证金
+    function setCustodyAccount(address newAccount) external onlyAdmin {
+        if (newAccount == address(0)) revert ZeroAddress();
+        custodyAccount = newAccount;
+        custodyProtected = true;
+        emit CustodyAccountUpdated(newAccount, true);
     }
 
     // ---------------------------------------------------------------

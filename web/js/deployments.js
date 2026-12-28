@@ -1,10 +1,11 @@
 (function (root) {
   root.CHAINHUB_DEPLOYMENT = {
+  "mode": "demo",
   "network": "localhost",
   "chainId": 31337,
   "rpcUrl": "http://127.0.0.1:8545",
-  "deployedAt": "2026-12-28T01:57:41.543Z",
-  "deployedBlock": 30,
+  "deployedAt": "2026-12-28T02:58:11.037Z",
+  "deployedBlock": 32,
   "contracts": {
     "registry": "0x5FbDB2315678afecb367f032d93F642f64180aa3",
     "token": "0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512",

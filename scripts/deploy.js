@@ -17,6 +17,7 @@ const ROLE_RISK = 5;
 const ROLE_AUDITOR = 6;
 const ROLE_ADMIN = 7;
 
+const MODE = process.env.CHAINHUB_MODE === "production" ? "production" : "demo";
 const RESERVE = CCY(20_000_000);
 const GUARANTEE_RATIO_BPS = 2000;
 const GRACE_PERIOD = 7 * DAY;
@@ -101,11 +102,16 @@ async function main() {
   await (await hub.setDiscountRate(core2.address, DISCOUNT_RATES.core2)).wait();
   await (await hub.setGovernor(governorAddress)).wait();
 
+  // 保证金托管专户保护：管理员回收路径不得销毁 Hub 余额
+  await (await token.setCustodyAccount(hubAddress)).wait();
   await (await token.setReserve(RESERVE)).wait();
   await (await token.issue(core1.address, INITIAL_FUNDS.core1)).wait();
   await (await token.issue(core2.address, INITIAL_FUNDS.core2)).wait();
   await (await token.issue(bank1.address, INITIAL_FUNDS.bank1)).wait();
   await (await token.issue(bank2.address, INITIAL_FUNDS.bank2)).wait();
+
+  // 初始发行完成后将结算币政策（发行 / 储备 / 暂停 / 管理员迁移）交由多签治理
+  await (await token.transferAdmin(governorAddress)).wait();
 
   for (const signer of [core1, core2, bank1, bank2]) {
     await (await token.connect(signer).approve(hubAddress, ethers.MaxUint256)).wait();
@@ -127,6 +133,7 @@ async function main() {
   ];
 
   const deployment = {
+    mode: MODE,
     network: network.name,
     chainId: Number((await ethers.provider.getNetwork()).chainId),
     rpcUrl: "http://127.0.0.1:8545",
@@ -158,7 +165,7 @@ async function main() {
       role: item.role,
       kyc: item.kyc,
       initialFund: item.initialFund,
-      privateKey: privateKeyOf(item.signer, item.index),
+      ...(MODE === "demo" ? { privateKey: privateKeyOf(item.signer, item.index) } : {}),
     })),
   };
 
@@ -169,6 +176,7 @@ async function main() {
 
   // 同步一份前端可加载的部署信息（不含私钥）
   const frontendDeployment = {
+    mode: deployment.mode,
     network: deployment.network,
     chainId: deployment.chainId,
     rpcUrl: deployment.rpcUrl,
@@ -185,7 +193,23 @@ async function main() {
     "utf8"
   );
 
+  // 仅本地演示模式写出公开测试私钥；正式模式明确禁用页面内快速签名
+  const demoKeys = MODE === "demo"
+    ? Object.fromEntries(
+        accounts.map((item) => {
+          const key = privateKeyOf(item.signer, item.index);
+          return key ? [item.signer.address.toLowerCase(), key] : null;
+        }).filter(Boolean)
+      )
+    : {};
+  fs.writeFileSync(
+    path.join(__dirname, "..", "web", "js", "demo-keys.js"),
+    `(function (root) {\n  root.CHAINHUB_DEMO_KEYS = ${JSON.stringify(demoKeys, null, 2)};\n})(typeof self !== "undefined" ? self : this);\n`,
+    "utf8"
+  );
+
   console.log("\n链易融部署完成：");
+  console.log(`  运行模式     ${MODE === "demo" ? "本地演示（含公开测试私钥，仅用于 31337 本地链）" : "正式模式（页面不持有私钥，全部由各参与方钱包签名）"}`);
   console.log(`  AccessRegistry  ${registryAddress}`);
   console.log(`  ChainYuan       ${tokenAddress}`);
   console.log(`  Governor        ${governorAddress}  (2/3 多签 + 1 小时时间锁)`);

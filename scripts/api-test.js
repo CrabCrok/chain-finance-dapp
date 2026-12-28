@@ -76,13 +76,36 @@ async function main() {
     return `确权 ${s.confirmed} ｜ 未到期 ${s.outstanding} ｜ 已结清 ${s.settled} ｜ 已违约 ${s.defaulted}`;
   });
 
-  await check("部署信息：四个合约地址齐全", async () => {
+  await check("部署信息：四个合约地址齐全且不含私钥", async () => {
     const { status, payload } = await json("/api/deployment");
     assert(status === 200, `HTTP ${status}`);
     for (const key of ["registry", "token", "hub", "governor"]) {
       assert(/^0x[a-fA-F0-9]{40}$/.test(payload.contracts[key]), `缺少 ${key} 地址`);
     }
-    return `hub ${payload.contracts.hub.slice(0, 10)}…`;
+    for (const account of payload.accounts || []) {
+      assert(!("privateKey" in account), "部署接口泄露了私钥字段");
+    }
+    return `hub ${payload.contracts.hub.slice(0, 10)}… ｜ 模式 ${payload.mode || "demo"}`;
+  });
+
+  await check("快照字段：链时间、贴现订单与最小单位整数", async () => {
+    const { status, payload } = await json("/api/snapshot");
+    assert(status === 200, `HTTP ${status}`);
+    assert(Number(payload.chain.chainTime) > 0, "缺少链时间 chainTime");
+    assert(Array.isArray(payload.discountOrders), "缺少 discountOrders");
+    assert(typeof (payload.statsWei && payload.statsWei.confirmed) === "string", "缺少 statsWei 整数口径");
+    return `链时间 ${new Date(payload.chain.chainTime).toISOString().slice(0, 19)} ｜ 订单 ${payload.discountOrders.length} 笔`;
+  });
+
+  await check("日报口径：累计贴息取 discountFee 而非累计贴现本金", async () => {
+    const ReportCore = require("../web/js/report-core.js");
+    const { metrics } = ReportCore.summarize({
+      events: [],
+      stats: { discounted: 1_800_000, discountFee: 23_669.8, confirmed: 1_930_000, outstanding: 1_800_000, settled: 50_000, defaulted: 80_000, loss: 64_000, guaranteeLocked: 360_000, vouchers: 7 },
+      vouchers: [],
+    });
+    assert(metrics.discountFeeTotal === 23_669.8, `实际 ${metrics.discountFeeTotal}`);
+    return `discountFeeTotal=${metrics.discountFeeTotal}`;
   });
 
   await check("日报列表：至少有一份今日日报", async () => {

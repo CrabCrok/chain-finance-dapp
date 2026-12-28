@@ -5,7 +5,9 @@
  * 设计取舍：
  * - 只读，不掌握任何私钥；
  * - 事件用于流水与统计，凭证状态按需从合约读取（数量小，直接读状态更可靠）；
- * - 检测到链重启（区块高度回退）时自动清空索引重新同步。
+ * - 检测到链重启（区块高度回退或同高度区块哈希变化）时自动清空索引重新同步；
+ * - 成员列表从 MemberOpened 事件动态发现，不局限于部署清单中的初始账户；
+ * - 全量事件持久化到缓存并供日报统计，快照仅输出最近 300 条给界面。
  */
 const fs = require("fs");
 const path = require("path");
@@ -17,7 +19,7 @@ const TOKEN_ABI = require("../web/js/abi/chain-yuan.js");
 const REGISTRY_ABI = require("../web/js/abi/access-registry.js");
 const GOVERNOR_ABI = require("../web/js/abi/governor.js");
 
-const STATUS_LABELS = ["未贴现", "已贴现", "已结清", "已违约"];
+const STATUS_LABELS = ["未贴现", "已贴现", "已结清", "已违约", "待领取（隔离托管）"];
 const ROLE_LABELS = {
   0: "合约账户",
   1: "供应商",
@@ -28,7 +30,8 @@ const ROLE_LABELS = {
   6: "审计",
   7: "管理员",
 };
-const MAX_EVENTS = 2000;
+const MAX_EVENTS = 50_000; // 完整事件持久化上限；快照展示仍只取最近 300 条
+const SNAPSHOT_EVENTS = 300;
 
 function toNumber(value) {
   return Number(ethers.formatEther(value));
@@ -52,12 +55,18 @@ class ChainIndex {
     this.chainId = null;
     this.events = [];
     this.vouchers = [];
+    this.discountOrders = [];
     this.members = [];
     this.stats = null;
+    this.statsWei = null;
     this.tokenInfo = null;
     this.governorInfo = null;
     this.labels = new Map();
+    this.knownAddresses = new Set();
     this.lastBlock = 0;
+    this.lastBlockHash = null;
+    this.registryLastBlock = 0;
+    this.chainTime = Date.now();
     this.blockTimes = new Map();
     this.lastError = null;
     this.lastPolledAt = null;
@@ -170,15 +179,23 @@ class ChainIndex {
     const cache = store.loadEventCache();
     if (!cache) return;
     const sameChain =
-      cache.chainId === this.chainId && cache.hub === (this.deployment && this.deployment.contracts.hub);
+      cache.chainId === this.chainId &&
+      cache.hub === (this.deployment && this.deployment.contracts.hub) &&
+      cache.registry === (this.deployment && this.deployment.contracts.registry);
     if (!sameChain) {
       console.log("[index] 检测到合约地址或链 ID 变化，丢弃旧索引");
       this.events = [];
       this.lastBlock = 0;
+      this.lastBlockHash = null;
+      this.knownAddresses = new Set();
+      this.registryLastBlock = 0;
       return;
     }
     this.events = Array.isArray(cache.events) ? cache.events : [];
     this.lastBlock = Number(cache.lastBlock) || 0;
+    this.lastBlockHash = cache.lastBlockHash || null;
+    this.registryLastBlock = Number(cache.registryLastBlock) || 0;
+    this.knownAddresses = new Set(Array.isArray(cache.knownAddresses) ? cache.knownAddresses : []);
     if (this.events.length) {
       console.log(`[index] 恢复 ${this.events.length} 条历史事件（至区块 ${this.lastBlock}）`);
     }
@@ -189,9 +206,27 @@ class ChainIndex {
     store.saveEventCache({
       chainId: this.chainId,
       hub: this.deployment.contracts.hub,
+      registry: this.deployment.contracts.registry,
       lastBlock: this.lastBlock,
+      lastBlockHash: this.lastBlockHash,
+      registryLastBlock: this.registryLastBlock,
+      knownAddresses: [...this.knownAddresses],
       updatedAt: new Date().toISOString(),
       events: this.events.slice(-MAX_EVENTS),
+    });
+  }
+
+  /** 全量事件（供日报统计，不受快照展示截断影响） */
+  allEvents() {
+    return this.events;
+  }
+
+  /** 按时间区间筛选事件；无有效时间的事件视为兼容项保留 */
+  eventsInWindow(fromMs, toMs) {
+    return this.events.filter((event) => {
+      const at = Number(event && event.at);
+      if (!Number.isFinite(at) || at <= 0) return true;
+      return at >= fromMs && at <= toMs + 5 * 60 * 1000;
     });
   }
 
@@ -231,19 +266,43 @@ class ChainIndex {
         return;
       }
 
-      const latest = await this.provider.getBlockNumber();
-      if (latest < this.lastBlock) {
-        console.log("[index] 链高度回退，判定为本地链重启，重建索引");
+      const latestBlock = await this.provider.getBlock("latest");
+      const latest = latestBlock.number;
+      this.chainTime = latestBlock.timestamp * 1000;
+      const anchor = this.lastBlock > 0 ? await this.provider.getBlock(this.lastBlock).catch(() => null) : null;
+      const reorg = latest < this.lastBlock || (this.lastBlockHash && anchor && anchor.hash !== this.lastBlockHash);
+      if (reorg) {
+        console.log("[index] 检测到链高度回退或同高度区块哈希变化，重建索引");
         this.events = [];
         this.blockTimes = new Map();
         this.lastBlock = 0;
+        this.lastBlockHash = null;
+        this.registryLastBlock = 0;
+        this.knownAddresses = new Set();
       }
 
       const fromBlock = this.lastBlock > 0 ? this.lastBlock + 1 : this.deployment.deployedBlock || 0;
-      if (fromBlock <= latest) {
-        const logs = await this.hub.queryFilter("*", fromBlock, latest);
-        const blocks = [...new Set(logs.map((log) => log.blockNumber))];
+      const registryFrom = this.registryLastBlock > 0 ? this.registryLastBlock + 1 : this.deployment.deployedBlock || 0;
+      if (fromBlock <= latest || registryFrom <= latest) {
+        const [logs, registryLogs] = await Promise.all([
+          fromBlock <= latest ? this.hub.queryFilter("*", fromBlock, latest) : Promise.resolve([]),
+          registryFrom <= latest ? this.registry.queryFilter("*", registryFrom, latest) : Promise.resolve([]),
+        ]);
+        const blocks = [...new Set([...logs, ...registryLogs].map((log) => log.blockNumber))];
         await Promise.all(blocks.map((number) => this.blockTime(number)));
+
+        // 从 MemberOpened 事件动态发现新开户成员，名称作为独立元数据管理
+        for (const log of registryLogs) {
+          const name = log.fragment && log.fragment.name;
+          if (name === "MemberOpened" && log.args && log.args.account) {
+            const address = String(log.args.account).toLowerCase();
+            this.knownAddresses.add(address);
+            if (!this.labels.has(address)) {
+              this.labels.set(address, `成员 ${shortAddress(address)}`);
+            }
+          }
+        }
+
         const fresh = [];
         for (const log of logs) {
           const at = await this.blockTime(log.blockNumber);
@@ -253,10 +312,16 @@ class ChainIndex {
         fresh.sort((a, b) => a.blockNumber - b.blockNumber || a.logIndex - b.logIndex);
         for (const event of fresh) this.events.push(event);
         if (this.events.length > MAX_EVENTS) this.events = this.events.slice(-MAX_EVENTS);
-        if (fresh.length) {
-          console.log(`[index] 新增 ${fresh.length} 条事件（区块 ${fromBlock}-${latest}）`);
+        if (fresh.length || registryLogs.length) {
+          console.log(`[index] 新增 ${fresh.length} 条业务事件、${registryLogs.length} 条成员事件（区块 ${fromBlock}-${latest}）`);
         }
         this.lastBlock = latest;
+        this.lastBlockHash = latestBlock.hash;
+        this.registryLastBlock = latest;
+        if (this.blockTimes.size > 5000) {
+          const keep = new Set([...this.blockTimes.keys()].sort((a, b) => b - a).slice(0, 5000));
+          for (const key of this.blockTimes.keys()) if (!keep.has(key)) this.blockTimes.delete(key);
+        }
         this.persist();
       }
 
@@ -293,9 +358,11 @@ class ChainIndex {
           coreEnterprise: args.coreEnterprise,
           supplier: args.supplier,
           amount: toNumber(args.amount),
+          amountWei: args.amount.toString(),
           maturity: Number(args.maturity) * 1000,
           tradeHash: args.tradeHash,
           guarantee: toNumber(args.guarantee),
+          guaranteeWei: args.guarantee.toString(),
           actor: args.coreEnterprise,
         };
       case "VoucherTransferred":
@@ -305,8 +372,30 @@ class ChainIndex {
           from: args.from,
           to: args.to,
           amount: toNumber(args.amount),
+          amountWei: args.amount.toString(),
           newVoucherId: Number(args.newVoucherId),
           actor: args.from,
+        };
+      case "DiscountRequested":
+        return {
+          ...base,
+          orderId: Number(args.orderId),
+          voucherId: Number(args.voucherId),
+          holder: args.holder,
+          bank: args.bank,
+          amount: toNumber(args.amount),
+          amountWei: args.amount.toString(),
+          minProceeds: toNumber(args.minProceeds),
+          minProceedsWei: args.minProceeds.toString(),
+          deadline: Number(args.deadline) * 1000,
+          actor: args.holder,
+        };
+      case "DiscountRequestCancelled":
+        return {
+          ...base,
+          orderId: Number(args.orderId),
+          holder: args.holder,
+          actor: args.holder,
         };
       case "VoucherDiscounted":
         return {
@@ -314,9 +403,13 @@ class ChainIndex {
           voucherId: Number(args.voucherId),
           bank: args.bank,
           amount: toNumber(args.amount),
+          amountWei: args.amount.toString(),
           proceeds: toNumber(args.proceeds),
+          proceedsWei: args.proceeds.toString(),
           fee: toNumber(args.fee),
+          feeWei: args.fee.toString(),
           rateBps: Number(args.rateBps),
+          orderId: Number(args.orderId),
           actor: args.bank,
         };
       case "VoucherSettled":
@@ -326,7 +419,9 @@ class ChainIndex {
           coreEnterprise: args.coreEnterprise,
           holder: args.holder,
           amount: toNumber(args.amount),
+          amountWei: args.amount.toString(),
           guaranteeReleased: toNumber(args.guaranteeReleased),
+          guaranteeReleasedWei: args.guaranteeReleased.toString(),
           actor: args.holder,
         };
       case "VoucherDefaulted":
@@ -336,7 +431,29 @@ class ChainIndex {
           coreEnterprise: args.coreEnterprise,
           holder: args.holder,
           guaranteePaid: toNumber(args.guaranteePaid),
+          guaranteePaidWei: args.guaranteePaid.toString(),
           loss: toNumber(args.loss),
+          lossWei: args.loss.toString(),
+          actor: args.holder,
+        };
+      case "VoucherHeld":
+        return {
+          ...base,
+          voucherId: Number(args.voucherId),
+          coreEnterprise: args.coreEnterprise,
+          holder: args.holder,
+          amount: toNumber(args.amount),
+          amountWei: args.amount.toString(),
+          guaranteeReleased: toNumber(args.guaranteeReleased),
+          guaranteeReleasedWei: args.guaranteeReleased.toString(),
+          actor: args.holder,
+        };
+      case "WithheldClaimed":
+        return {
+          ...base,
+          holder: args.holder,
+          amount: toNumber(args.amount),
+          amountWei: args.amount.toString(),
           actor: args.holder,
         };
       default:
@@ -346,16 +463,23 @@ class ChainIndex {
 
   async refreshState() {
     if (!this.hub) return;
+    // 固定同一个区块 tag 读取全部状态，避免跨块读取导致统计口径不一致
+    const anchorBlock = await this.provider.getBlock("latest");
+    const tag = anchorBlock.number;
+    this.chainTime = anchorBlock.timestamp * 1000;
+    const opts = { blockTag: tag };
+
     // 合约 view 调用彼此独立，并行发出，避免几十次 RPC 串行累加轮询耗时
-    const [rawStats, discountFee, totalSupply, totalIssued, totalBurned, reserve, reserveRatioBps] =
+    const [rawStats, discountFee, totalSupply, totalIssued, totalBurned, reserve, reserveRatioBps, orderCount] =
       await Promise.all([
-        this.hub.stats(),
-        this.hub.totalDiscountFee(),
-        this.token.totalSupply(),
-        this.token.totalIssued(),
-        this.token.totalBurned(),
-        this.token.reserveBalance(),
-        this.token.reserveRatioBps(),
+        this.hub.stats(opts),
+        this.hub.totalDiscountFee(opts),
+        this.token.totalSupply(opts),
+        this.token.totalIssued(opts),
+        this.token.totalBurned(opts),
+        this.token.reserveBalance(opts),
+        this.token.reserveRatioBps(opts),
+        this.hub.discountOrderCount(opts),
       ]);
     this.stats = {
       confirmed: toNumber(rawStats[0]),
@@ -368,12 +492,22 @@ class ChainIndex {
       vouchers: Number(rawStats[7]),
       discountFee: toNumber(discountFee),
     };
+    this.statsWei = {
+      confirmed: rawStats[0].toString(),
+      outstanding: rawStats[1].toString(),
+      discounted: rawStats[2].toString(),
+      settled: rawStats[3].toString(),
+      defaulted: rawStats[4].toString(),
+      loss: rawStats[5].toString(),
+      guaranteeLocked: rawStats[6].toString(),
+      discountFee: discountFee.toString(),
+    };
 
     const voucherCount = Math.min(this.stats.vouchers, 300);
     const rawVouchers = await Promise.all(
-      Array.from({ length: voucherCount }, (_, index) => this.hub.voucherOf(index + 1))
+      Array.from({ length: voucherCount }, (_, index) => this.hub.voucherOf(index + 1, opts))
     );
-    const now = Date.now();
+    const now = this.chainTime;
     this.vouchers = rawVouchers.map((voucher) => {
       const status = Number(voucher.status);
       const maturityMs = Number(voucher.maturity) * 1000;
@@ -385,15 +519,43 @@ class ChainIndex {
         holder: voucher.holder,
         holderLabel: this.labelOf(voucher.holder),
         amount: toNumber(voucher.amount),
+        amountWei: voucher.amount.toString(),
         guarantee: toNumber(voucher.guarantee),
+        guaranteeWei: voucher.guarantee.toString(),
         maturity: maturityMs,
         createdAt: Number(voucher.createdAt) * 1000,
         settledAt: Number(voucher.settledAt) * 1000,
         status,
         statusLabel: STATUS_LABELS[status] || "未知",
         tradeHash: voucher.tradeHash,
+        parentId: Number(voucher.parentId),
         daysLeft,
         matured: maturityMs <= now,
+      };
+    });
+
+    const rawOrders = await Promise.all(
+      Array.from({ length: Math.min(Number(orderCount), 300) }, (_, index) => this.hub.discountOrderOf(index + 1, opts))
+    );
+    this.discountOrders = rawOrders.map((order) => {
+      const deadline = Number(order.deadline) * 1000;
+      let state = "pending";
+      if (order.used) state = "used";
+      else if (order.cancelled) state = "cancelled";
+      else if (now > deadline) state = "expired";
+      return {
+        id: Number(order.id),
+        voucherId: Number(order.voucherId),
+        holder: order.holder,
+        holderLabel: this.labelOf(order.holder),
+        bank: order.bank,
+        bankLabel: this.labelOf(order.bank),
+        amount: toNumber(order.amount),
+        amountWei: order.amount.toString(),
+        minProceeds: toNumber(order.minProceeds),
+        minProceedsWei: order.minProceeds.toString(),
+        deadline,
+        state,
       };
     });
 
@@ -404,13 +566,15 @@ class ChainIndex {
       totalBurned: toNumber(totalBurned),
       reserve: toNumber(reserve),
       reserveRatioBps: Number(reserveRatioBps),
+      totalSupplyWei: totalSupply.toString(),
+      reserveWei: reserve.toString(),
     };
 
     const [threshold, delay, proposalCount, signers] = await Promise.all([
-      this.governor.threshold(),
-      this.governor.delay(),
-      this.governor.proposalCount(),
-      this.governor.signers(),
+      this.governor.threshold(opts),
+      this.governor.delay(opts),
+      this.governor.proposalCount(opts),
+      this.governor.signers(opts),
     ]);
     this.governorInfo = {
       threshold: Number(threshold),
@@ -419,13 +583,33 @@ class ChainIndex {
       signers: signers.map((address) => ({ address, label: this.labelOf(address) })),
     };
 
-    const members = await Promise.all(
-      (this.deployment.accounts || []).map(async (account) => {
+    // 成员集合 = 部署清单账户 ∪ MemberOpened 事件动态发现的账户
+    const addressSet = new Map();
+    for (const account of this.deployment.accounts || []) {
+      addressSet.set(String(account.address).toLowerCase(), {
+        key: account.key,
+        label: account.label,
+        address: account.address,
+      });
+    }
+    for (const address of this.knownAddresses) {
+      if (!addressSet.has(address)) {
+        addressSet.set(address, {
+          key: "dynamic",
+          label: this.labels.get(address) || `成员 ${shortAddress(address)}`,
+          address,
+        });
+      }
+    }
+    this.members = (await Promise.all(
+      [...addressSet.values()].map(async (account) => {
         try {
-          const [member, balance] = await Promise.all([
-            this.registry.memberOf(account.address),
-            this.token.balanceOf(account.address),
+          const [member, balance, claimable] = await Promise.all([
+            this.registry.memberOf(account.address, opts),
+            this.token.balanceOf(account.address, opts),
+            this.hub.claimableBalance(account.address, opts),
           ]);
+          if (Number(member[3]) === 0) return null;
           return {
             key: account.key,
             label: account.label,
@@ -436,20 +620,23 @@ class ChainIndex {
             frozen: member[2],
             openedAt: Number(member[3]) * 1000,
             balance: toNumber(balance),
+            balanceWei: balance.toString(),
+            claimableBalance: toNumber(claimable),
+            claimableBalanceWei: claimable.toString(),
+            canFreeze: Number(member[0]) === 5 || Number(member[0]) === 7,
           };
         } catch {
-          // 单个成员读取失败不影响整体
           return null;
         }
       })
-    );
-    this.members = members.filter(Boolean);
-    this.blockNumber = await this.provider.getBlockNumber();
+    )).filter(Boolean);
+    this.blockNumber = tag;
   }
 
   /** 数据版本号：区块、事件数或任意统计口径变化时才递增，前端据此判断是否需要重绘 */
   revision() {
     const stats = this.stats || {};
+    const orders = (this.discountOrders || []).map((o) => `${o.id}:${o.state}`).join(",");
     return [
       this.lastBlock,
       this.events.length,
@@ -458,6 +645,8 @@ class ChainIndex {
       stats.discounted || 0,
       stats.settled || 0,
       stats.defaulted || 0,
+      this.members.length,
+      orders,
     ].join(":");
   }
 
@@ -469,12 +658,14 @@ class ChainIndex {
         connected: this.connected,
         chainId: this.chainId,
         blockNumber: this.lastBlock,
+        chainTime: this.chainTime,
         rpcUrl: this.config.chain.rpcUrl,
         latencyMs: this.latencyMs,
         lastPolledAt: this.lastPolledAt,
       },
       deployment: this.deployment
         ? {
+            mode: this.deployment.mode || "demo",
             hub: this.deployment.contracts.hub,
             token: this.deployment.contracts.token,
             registry: this.deployment.contracts.registry,
@@ -494,11 +685,14 @@ class ChainIndex {
         vouchers: 0,
         discountFee: 0,
       },
+      statsWei: this.statsWei || {},
       token: this.tokenInfo || { symbol: "CCY", totalSupply: 0, totalIssued: 0, totalBurned: 0, reserve: 0, reserveRatioBps: 0 },
       governor: this.governorInfo || { threshold: 0, delay: 0, proposalCount: 0, signers: [] },
       members: this.members,
       vouchers: this.vouchers,
-      events: this.events.slice(-300).reverse(),
+      discountOrders: this.discountOrders,
+      allEventsCount: this.events.length,
+      events: this.events.slice(-SNAPSHOT_EVENTS).reverse(),
       error: this.lastError,
     };
   }

@@ -35,6 +35,7 @@ async function execGovernance(governor, [proposer, approver1, approver2], target
 describe("链易融 · 多级应收账款确权与流转", function () {
   let admin, risk, auditor, regulator, core1, core2, s1, s2, s3, bank1, bank2;
   let registry, token, governor, hub;
+  let tradeSeq = 0;
 
   beforeEach(async function () {
     [admin, risk, auditor, regulator, core1, core2, s1, s2, s3, bank1, bank2] = await ethers.getSigners();
@@ -60,6 +61,7 @@ describe("链易融 · 多级应收账款确权与流转", function () {
     await registry.openAccount(bank2.address, ROLE_BANK, true);
     // 合约自身作为资金托管地址，需要在成员名册里标记 KYC，否则结算币无法转入
     await registry.openAccount(await hub.getAddress(), 0, true);
+    await token.setCustodyAccount(await hub.getAddress());
 
     await hub.setParams(2000, 7n * DAY, 365n * DAY);
     await hub.setCreditLimit(core1.address, CCY(5_000_000));
@@ -79,12 +81,25 @@ describe("链易融 · 多级应收账款确权与流转", function () {
     }
   });
 
-  async function confirm(signer, supplier, amount, days = 90) {
+  async function confirm(signer, supplier, amount, days = 90, explicitHash = null) {
     const maturity = (await now()) + BigInt(days) * DAY;
-    const hash = ethers.keccak256(ethers.toUtf8Bytes(`trade-${supplier.address}-${amount}-${days}`));
+    const hash = explicitHash || ethers.keccak256(ethers.toUtf8Bytes(`trade-${supplier.address}-${amount}-${days}-${++tradeSeq}`));
     await hub.connect(signer).confirmReceivable(supplier.address, amount, maturity, hash);
     const id = await hub.voucherCount();
     return { id, maturity, hash };
+  }
+
+  /** 持有人发起贴现申请，返回订单号 */
+  async function requestDiscount(holder, bank, voucherId, amount, minProceeds = 0n, deadlineDays = 1) {
+    const deadline = (await now()) + BigInt(deadlineDays) * DAY;
+    await hub.connect(holder).requestDiscount(voucherId, bank.address, amount, minProceeds, Number(deadline));
+    return Number(await hub.discountOrderCount());
+  }
+
+  async function requestAndDiscount(holder, bank, voucherId, amount, minProceeds = 0n) {
+    const orderId = await requestDiscount(holder, bank, voucherId, amount, minProceeds);
+    await hub.connect(bank).discountVoucher(orderId);
+    return orderId;
   }
 
   // ---------------------------------------------------------------- 成员层
@@ -160,9 +175,31 @@ describe("链易融 · 多级应收账款确权与流转", function () {
     });
 
     it("回收即销毁，储备不能低于流通量", async function () {
-      await token.redeem(bank2.address, CCY(1_000_000));
+      await token.connect(bank2).redeem(bank2.address, CCY(1_000_000));
       expect(await token.totalSupply()).to.equal(CCY(10_300_000));
       await expect(token.setReserve(CCY(1))).to.be.revertedWithCustomError(token, "ReserveBelowSupply");
+    });
+
+    it("管理员不能单方销毁他人余额或保证金托管专户", async function () {
+      await expect(token.redeem(bank2.address, CCY(1))).to.be.revertedWithCustomError(
+        token,
+        "InsufficientAllowance"
+      );
+      await confirm(core1, s1, CCY(100_000), 90);
+      const escrow = await hub.getAddress();
+      expect(await token.balanceOf(escrow)).to.equal(CCY(20_000));
+      // 无授权时代理回收先因授权不足被拒
+      await expect(token.redeem(escrow, CCY(20_000))).to.be.revertedWithCustomError(
+        token,
+        "InsufficientAllowance"
+      );
+      // 托管账户没有给任何运营方授权，管理员无法代理销毁其保证金；
+      // 即使未来获得授权，CustodyProtected 仍作为纵深防御拦截。
+      expect(await token.allowance(escrow, admin.address)).to.equal(0n);
+      await expect(token.connect(admin).redeem(escrow, CCY(20_000))).to.be.revertedWithCustomError(
+        token,
+        "InsufficientAllowance"
+      );
     });
 
     it("未 KYC 地址不能接收转账，冻结账户不能转出", async function () {
@@ -337,9 +374,10 @@ describe("链易融 · 多级应收账款确权与流转", function () {
       const { id, maturity } = await confirm(core1, s1, CCY(100_000), 90);
       const supplierBefore = await token.balanceOf(s1.address);
       const bankBefore = await token.balanceOf(bank1.address);
-      const tx = await hub.connect(bank1).discountVoucher(id, CCY(100_000));
-      const receipt = await tx.wait();
-      const block = await ethers.provider.getBlock(receipt.blockNumber);
+      const orderId = await requestAndDiscount(s1, bank1, id, CCY(100_000));
+      const event = (await hub.queryFilter(hub.filters.VoucherDiscounted(id, bank1.address))).slice(-1)[0];
+      expect(Number(event.args.orderId)).to.equal(orderId);
+      const block = await ethers.provider.getBlock(event.blockNumber);
       const secondsLeft = maturity - BigInt(block.timestamp);
       const expectedFee = (CCY(100_000) * 600n * secondsLeft) / (10_000n * 365n * DAY);
       const expectedProceeds = CCY(100_000) - expectedFee;
@@ -355,7 +393,7 @@ describe("链易融 · 多级应收账款确权与流转", function () {
 
     it("部分贴现生成新凭证，剩余部分仍可继续流转", async function () {
       const { id } = await confirm(core1, s1, CCY(100_000), 90);
-      await hub.connect(bank1).discountVoucher(id, CCY(30_000));
+      await requestAndDiscount(s1, bank1, id, CCY(30_000));
       const origin = await hub.voucherOf(id);
       const childId = await hub.voucherCount();
       const child = await hub.voucherOf(childId);
@@ -369,27 +407,39 @@ describe("链易融 · 多级应收账款确权与流转", function () {
       expect((await hub.voucherOf(id)).holder).to.equal(s2.address);
     });
 
-    it("非银行不能贴现", async function () {
+    it("非持有人不能发起贴现申请，非订单指定银行不能执行贴现", async function () {
       const { id } = await confirm(core1, s1, CCY(100_000), 90);
+      const deadline = (await now()) + DAY;
       await expect(
-        hub.connect(s2).discountVoucher(id, CCY(1))
-      ).to.be.revertedWithCustomError(hub, "RoleMismatch");
+        hub.connect(s2).requestDiscount(id, bank1.address, CCY(1), 0, deadline)
+      ).to.be.revertedWithCustomError(hub, "NotHolder");
+      const orderId = await requestDiscount(s1, bank1, id, CCY(1));
+      await expect(
+        hub.connect(s2).discountVoucher(orderId)
+      ).to.be.revertedWithCustomError(hub, "OrderBankMismatch");
+      await expect(
+        hub.connect(bank2).discountVoucher(orderId)
+      ).to.be.revertedWithCustomError(hub, "OrderBankMismatch");
     });
 
     it("同一凭证不能重复贴现", async function () {
       const { id } = await confirm(core1, s1, CCY(100_000), 90);
-      await hub.connect(bank1).discountVoucher(id, CCY(100_000));
+      const orderId = await requestAndDiscount(s1, bank1, id, CCY(100_000));
       await expect(
-        hub.connect(bank2).discountVoucher(id, CCY(1))
+        hub.connect(bank1).discountVoucher(orderId)
+      ).to.be.revertedWithCustomError(hub, "OrderUsed");
+      await expect(
+        hub.connect(s1).requestDiscount(id, bank2.address, CCY(1), 0, (await now()) + DAY)
       ).to.be.revertedWithCustomError(hub, "InvalidStatus");
     });
 
     it("已到期凭证不能贴现", async function () {
       const { id } = await confirm(core1, s1, CCY(100_000), 1);
+      const orderId = await requestDiscount(s1, bank1, id, CCY(1), 0n, 30);
       await ethers.provider.send("evm_increaseTime", [2 * 86400]);
       await ethers.provider.send("evm_mine", []);
       await expect(
-        hub.connect(bank1).discountVoucher(id, CCY(1))
+        hub.connect(bank1).discountVoucher(orderId)
       ).to.be.revertedWithCustomError(hub, "VoucherMatured");
     });
 
@@ -431,7 +481,7 @@ describe("链易融 · 多级应收账款确权与流转", function () {
 
     it("已贴现凭证到期由银行收款", async function () {
       const { id } = await confirm(core1, s1, CCY(100_000), 1);
-      await hub.connect(bank1).discountVoucher(id, CCY(100_000));
+      await requestAndDiscount(s1, bank1, id, CCY(100_000));
       await ethers.provider.send("evm_increaseTime", [2 * 86400]);
       await ethers.provider.send("evm_mine", []);
       const bankBefore = await token.balanceOf(bank1.address);
@@ -483,7 +533,7 @@ describe("链易融 · 多级应收账款确权与流转", function () {
         hub.connect(s2).transferVoucher(1, s3.address, CCY(1))
       ).to.be.revertedWithCustomError(hub, "InvalidStatus");
       await expect(
-        hub.connect(bank1).discountVoucher(1, CCY(1))
+        hub.connect(s2).requestDiscount(1, bank1.address, CCY(1), 0, (await now()) + DAY)
       ).to.be.revertedWithCustomError(hub, "InvalidStatus");
     });
   });
@@ -549,7 +599,7 @@ describe("链易融 · 多级应收账款确权与流转", function () {
       const { id } = await confirm(core1, s1, CCY(1_000_000), 90);
       await hub.connect(s1).transferVoucher(id, s2.address, CCY(400_000));
       const childId = await hub.voucherCount();
-      await hub.connect(bank1).discountVoucher(childId, CCY(400_000));
+      await requestAndDiscount(s2, bank1, childId, CCY(400_000));
 
       expect(await hub.totalConfirmed()).to.equal(CCY(1_000_000));
       expect(await hub.outstanding()).to.equal(CCY(1_000_000));
@@ -588,6 +638,197 @@ describe("链易融 · 多级应收账款确权与流转", function () {
       expect(await hub.outstanding()).to.equal(CCY(200_000));
       expect(await hub.totalSettled()).to.equal(CCY(100_000));
       expect(await hub.totalDefaulted()).to.equal(0n);
+    });
+  });
+
+  // ---------------------------------------------------------------- 安全边界与治理不变量
+  // 对应《项目测试与修改建议》中的独立边界复现场景，全部固化进回归测试
+
+  describe("安全边界与治理不变量", function () {
+    it("同一基础应收明细（tradeHash）不得重复确权；子凭证继承标识与父子关系", async function () {
+      const { id, hash } = await confirm(core1, s1, CCY(1_000), 90, ethers.id("invoice-unique-001"));
+      await expect(
+        hub.connect(core1).confirmReceivable(s1.address, CCY(1_000), (await now()) + 90n * DAY, hash)
+      ).to.be.revertedWithCustomError(hub, "TradeHashUsed");
+      // 其他核心企业的相同编号互不影响
+      await hub.connect(core2).confirmReceivable(s2.address, CCY(1_000), (await now()) + 90n * DAY, hash);
+      await hub.connect(s1).transferVoucher(id, s2.address, CCY(400));
+      const child = await hub.voucherOf(await hub.voucherCount());
+      expect(child.tradeHash).to.equal(hash);
+      expect(child.parentId).to.equal(id);
+    });
+
+    it("银行不能未经持有人申请直接贴现，过期/取消/重复/银行不符的订单均被拒绝", async function () {
+      const { id } = await confirm(core1, s1, CCY(1_000), 90);
+      await expect(hub.connect(bank1).discountVoucher(1)).to.be.revertedWithCustomError(hub, "OrderNotFound");
+
+      const orderId = await requestDiscount(s1, bank1, id, CCY(1_000), 0n, 1);
+      await expect(hub.connect(bank2).discountVoucher(orderId)).to.be.revertedWithCustomError(
+        hub,
+        "OrderBankMismatch"
+      );
+      await hub.connect(s1).cancelDiscountRequest(orderId);
+      await expect(hub.connect(bank1).discountVoucher(orderId)).to.be.revertedWithCustomError(
+        hub,
+        "OrderCancelled"
+      );
+
+      // 申请时按当前利率给出可接受的最低实收；若执行前治理上调贴现率，执行时必须拒绝
+      const [previewFee] = await hub.discountPreview(core1.address, CCY(500), (await hub.voucherOf(id)).maturity);
+      const order2 = await requestDiscount(s1, bank1, id, CCY(500), CCY(500) - previewFee, 30);
+      await execGovernance(
+        governor,
+        [admin, risk, auditor],
+        await hub.getAddress(),
+        hub.interface.encodeFunctionData("setDiscountRate", [core1.address, 3000])
+      );
+      await expect(hub.connect(bank1).discountVoucher(order2)).to.be.revertedWithCustomError(
+        hub,
+        "MinProceedsNotMet"
+      );
+
+      const order3 = await requestDiscount(s1, bank1, id, CCY(500), 0n, 1);
+      await ethers.provider.send("evm_increaseTime", [2 * 86400]);
+      await ethers.provider.send("evm_mine", []);
+      await expect(hub.connect(bank1).discountVoucher(order3)).to.be.revertedWithCustomError(
+        hub,
+        "OrderExpired"
+      );
+
+      // 未过期订单可正常成交，且同一订单不能重复成交
+      const order4 = await requestDiscount(s1, bank1, id, CCY(500), 0n, 30);
+      await hub.connect(bank1).discountVoucher(order4);
+      await expect(hub.connect(bank1).discountVoucher(order4)).to.be.revertedWithCustomError(
+        hub,
+        "OrderUsed"
+      );
+      expect((await hub.voucherOf(id)).status).to.equal(STATUS_ACTIVE);
+      expect((await hub.voucherOf(await hub.voucherCount())).status).to.equal(STATUS_DISCOUNTED);
+    });
+
+    it("已冻结或撤销 KYC 的持有人不能转出凭证，解冻后恢复", async function () {
+      const { id } = await confirm(core1, s1, CCY(1_000), 90);
+      await registry.connect(risk).freeze(s1.address);
+      await expect(
+        hub.connect(s1).transferVoucher(id, s2.address, CCY(1_000))
+      ).to.be.revertedWithCustomError(hub, "AccountFrozen");
+      await registry.unfreeze(s1.address);
+      await registry.setKyc(s1.address, false);
+      await expect(
+        hub.connect(s1).transferVoucher(id, s2.address, CCY(1_000))
+      ).to.be.revertedWithCustomError(hub, "KycRequired");
+      await registry.setKyc(s1.address, true);
+      await hub.connect(s1).transferVoucher(id, s2.address, CCY(1_000));
+      expect((await hub.voucherOf(id)).holder).to.equal(s2.address);
+    });
+
+    it("审计角色不能单独冻结成员（显式权限集合）", async function () {
+      expect(await registry.canFreeze(auditor.address)).to.equal(false);
+      expect(await registry.canFreeze(risk.address)).to.equal(true);
+      expect(await registry.canFreeze(admin.address)).to.equal(true);
+      await expect(
+        registry.connect(auditor).freeze(s1.address)
+      ).to.be.revertedWithCustomError(registry, "NotRiskOrAdmin");
+      await registry.connect(risk).freeze(s1.address);
+      expect(await registry.isFrozen(s1.address)).to.equal(true);
+    });
+
+    it("冻结收款方时核心企业付款进入隔离托管，不误判违约，解冻后可领取", async function () {
+      const { id } = await confirm(core1, s1, CCY(100_000), 1);
+      await registry.connect(risk).freeze(s1.address);
+      await ethers.provider.send("evm_increaseTime", [8 * 86400]);
+      await ethers.provider.send("evm_mine", []);
+
+      const coreBefore = await token.balanceOf(core1.address);
+      await hub.settleVoucher(id);
+      expect((await hub.voucherOf(id)).status).to.equal(4); // STATUS_HELD
+      expect(await hub.claimableBalance(s1.address)).to.equal(CCY(100_000));
+      expect(await hub.totalDefaulted()).to.equal(0n);
+      expect(await hub.totalGuaranteeLocked()).to.equal(0n);
+      expect(await token.balanceOf(core1.address)).to.equal(coreBefore - CCY(100_000) + CCY(20_000));
+
+      // 冻结期间不能领取
+      await expect(hub.connect(s1).claimWithheld()).to.be.revertedWithCustomError(hub, "AccountFrozen");
+      await registry.unfreeze(s1.address);
+      const before = await token.balanceOf(s1.address);
+      await hub.connect(s1).claimWithheld();
+      expect(await token.balanceOf(s1.address)).to.equal(before + CCY(100_000));
+      expect(await hub.claimableBalance(s1.address)).to.equal(0n);
+    });
+
+    it("核心企业违约且收款人被冻结时保证金进入隔离托管；全局暂停不认定违约", async function () {
+      await confirm(core2, s2, CCY(200_000), 1);
+      await token.connect(core2).transfer(bank1.address, CCY(150_000));
+      await registry.connect(risk).freeze(s2.address);
+      await ethers.provider.send("evm_increaseTime", [10 * 86400]);
+      await ethers.provider.send("evm_mine", []);
+      await hub.settleVoucher(1);
+      expect((await hub.voucherOf(1)).status).to.equal(STATUS_DEFAULTED);
+      expect(await hub.claimableBalance(s2.address)).to.equal(CCY(40_000));
+      expect(await hub.totalGuaranteeLocked()).to.equal(0n);
+
+      // 全局暂停时结算 revert，不推进状态、不认定违约
+      const data = await confirm(core1, s1, CCY(50_000), 1);
+      await token.pause();
+      await ethers.provider.send("evm_increaseTime", [10 * 86400]);
+      await ethers.provider.send("evm_mine", []);
+      await expect(hub.settleVoucher(data.id)).to.be.revertedWithCustomError(hub, "PaymentFailed");
+      expect((await hub.voucherOf(data.id)).status).to.equal(STATUS_ACTIVE);
+      await token.unpause();
+      await hub.settleVoucher(data.id);
+      expect((await hub.voucherOf(data.id)).status).to.equal(STATUS_SETTLED);
+    });
+
+    it("时间锁从审批达标后起算：提前等待再审批不能立刻执行", async function () {
+      const data = hub.interface.encodeFunctionData("setDiscountRate", [core1.address, 900]);
+      await governor.connect(admin).propose(await hub.getAddress(), 0, data);
+      const id = await governor.proposalCount();
+      await ethers.provider.send("evm_increaseTime", [3601]);
+      await ethers.provider.send("evm_mine", []);
+      await governor.approve(id);
+      await governor.connect(risk).approve(id);
+      await expect(governor.execute(id)).to.be.revertedWithCustomError(governor, "TooEarly");
+      await ethers.provider.send("evm_increaseTime", [3601]);
+      await ethers.provider.send("evm_mine", []);
+      await governor.execute(id);
+      expect(await hub.discountRateBps(core1.address)).to.equal(900);
+    });
+
+    it("移除签名人后阈值与人数始终自洽，治理不锁死，被移除者旧票作废", async function () {
+      // 提案 1：移除 auditor；提案 2：移除 risk
+      for (const signer of [auditor, risk]) {
+        await governor.propose(await governor.getAddress(), 0, governor.interface.encodeFunctionData("removeSigner", [signer.address]));
+      }
+      await governor.approve(1);
+      await governor.connect(risk).approve(1);
+      await governor.approve(2);
+      await governor.connect(risk).approve(2);
+      await ethers.provider.send("evm_increaseTime", [3601]);
+      await ethers.provider.send("evm_mine", []);
+      await governor.execute(1);
+      await governor.execute(2);
+      expect(await governor.signerCount()).to.equal(1n);
+      expect(await governor.threshold()).to.equal(1n);
+      // 移除最后一名签名人被拒绝
+      await governor.propose(await governor.getAddress(), 0, governor.interface.encodeFunctionData("removeSigner", [admin.address]));
+      const last = await governor.proposalCount();
+      await governor.approve(last);
+      await ethers.provider.send("evm_increaseTime", [3601]);
+      await ethers.provider.send("evm_mine", []);
+      await expect(governor.execute(last)).to.be.revertedWithCustomError(governor, "CallFailed");
+      // 仍可通过原子变更恢复 2/3 治理
+      await governor.propose(
+        await governor.getAddress(),
+        0,
+        governor.interface.encodeFunctionData("updateGovernance", [[risk.address, auditor.address], [], 2])
+      );
+      const restoreId = await governor.proposalCount();
+      await governor.approve(restoreId);
+      await ethers.provider.send("evm_increaseTime", [3601]);
+      await ethers.provider.send("evm_mine", []);
+      await governor.execute(restoreId);
+      expect(await governor.signerCount()).to.equal(3n);
+      expect(await governor.threshold()).to.equal(2n);
     });
   });
 });

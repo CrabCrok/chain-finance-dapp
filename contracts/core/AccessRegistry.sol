@@ -59,8 +59,15 @@ contract AccessRegistry {
         _;
     }
 
+    /**
+     * @dev 冻结权限必须由显式角色集合判定，不能用 role >= ROLE_RISK 推导：
+     *      审计（6）虽然编号大于风控（5），但不应拥有冻结他人资产的权限。
+     */
     modifier onlyRiskOrAdmin() {
-        if (!_hasAtLeast(msg.sender, ROLE_RISK)) revert NotRiskOrAdmin();
+        uint8 role = _members[msg.sender].role;
+        if (_members[msg.sender].openedAt == 0 || (role != ROLE_RISK && role != ROLE_ADMIN)) {
+            revert NotRiskOrAdmin();
+        }
         _;
     }
 
@@ -158,8 +165,21 @@ contract AccessRegistry {
         return _members[account].openedAt != 0 && _members[account].role == role;
     }
 
+    /// @notice 仅用于兼容查询；合约鉴权一律使用显式角色集合，不再依赖此函数
     function hasAtLeastRole(address account, uint8 role) external view returns (bool) {
         return _hasAtLeast(account, role);
+    }
+
+    /// @notice 是否具备冻结 / 解冻权限（仅风控与管理员）
+    function canFreeze(address account) external view returns (bool) {
+        Member storage member = _members[account];
+        if (member.openedAt == 0) return false;
+        return member.role == ROLE_RISK || member.role == ROLE_ADMIN;
+    }
+
+    /// @notice 是否具备成员准入、KYC 与角色管理权限（仅管理员）
+    function canManageMembers(address account) external view returns (bool) {
+        return _members[account].openedAt != 0 && _members[account].role == ROLE_ADMIN;
     }
 
     function memberOf(address account)

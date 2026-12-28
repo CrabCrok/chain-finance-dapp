@@ -122,8 +122,14 @@ function describeTx(tx) {
       };
     case "transferVoucher":
       return { from, action: "拆分转让", detail: `凭证 #${a[0]} 的 ${fmtAmount(a[2])} CCY → ${labelOf(a[1])}` };
+    case "requestDiscount":
+      return { from, action: "发起贴现申请", detail: `凭证 #${a[0]} 的 ${fmtAmount(a[2])} CCY → ${labelOf(a[1])}（最低实收 ${fmtAmount(a[3])} CCY）` };
+    case "cancelDiscountRequest":
+      return { from, action: "撤销贴现申请", detail: `订单 #${a[0]}` };
     case "discountVoucher":
-      return { from, action: "银行贴现", detail: `凭证 #${a[0]} 的 ${fmtAmount(a[1])} CCY` };
+      return { from, action: "银行凭订单贴现", detail: `订单 #${a[0]}` };
+    case "claimWithheld":
+      return { from, action: "领取隔离托管款", detail: labelOf(from) };
     case "settleVoucher":
       return { from, action: "到期结算", detail: `凭证 #${a[0]}` };
     case "transfer":

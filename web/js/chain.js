@@ -373,8 +373,23 @@
     transferVoucher(voucherId, to, amountCcy) {
       return this.sendTx("hub", "transferVoucher", [voucherId, to, ethers.parseEther(String(amountCcy))]);
     },
-    discountVoucher(voucherId, amountCcy) {
-      return this.sendTx("hub", "discountVoucher", [voucherId, ethers.parseEther(String(amountCcy))]);
+    /** 持有人发起一次性贴现申请，指定银行、金额、最低实收与截止时间 */
+    async requestDiscount(voucherId, bank, amountCcy, minProceedsCcy, deadlineDays = 7) {
+      const voucher = await this.hub.voucherOf(voucherId);
+      const amount = ethers.parseEther(String(amountCcy));
+      const minProceeds = ethers.parseEther(String(minProceedsCcy || "0"));
+      const deadline = BigInt(Math.floor(Date.now() / 1000) + Number(deadlineDays) * 86400);
+      return this.sendTx("hub", "requestDiscount", [voucherId, bank, amount, minProceeds, deadline]);
+    },
+    cancelDiscountRequest(orderId) {
+      return this.sendTx("hub", "cancelDiscountRequest", [Number(orderId)]);
+    },
+    /** 银行凭持有人签署的订单执行贴现 */
+    discountVoucher(orderId) {
+      return this.sendTx("hub", "discountVoucher", [Number(orderId)]);
+    },
+    claimWithheld() {
+      return this.sendTx("hub", "claimWithheld", []);
     },
     settleVoucher(voucherId) {
       return this.sendTx("hub", "settleVoucher", [voucherId]);
@@ -436,7 +451,9 @@
           id: i,
           target: p.target,
           data: p.data,
-          eta: Number(p.eta) * 1000,
+          eta: Number(p.readyAt || p.eta) * 1000,
+          readyAt: Number(p.readyAt) * 1000,
+          queued: p.queued,
           approvals: Number(p.approvals),
           executed: p.executed,
           cancelled: p.cancelled,
@@ -464,7 +481,12 @@
       const registry = new ethers.Contract(c.registry, REGISTRY_ABI, provider);
       const governor = new ethers.Contract(c.governor, GOVERNOR_ABI, provider);
 
-      const raw = await hub.stats();
+      const anchor = await provider.getBlock("latest");
+      const tag = anchor.number;
+      const chainTime = anchor.timestamp * 1000;
+      const opts = { blockTag: tag };
+      const raw = await hub.stats(opts);
+      const feeWei = await hub.totalDiscountFee(opts);
       const stats = {
         confirmed: Number(ethers.formatEther(raw[0])),
         outstanding: Number(ethers.formatEther(raw[1])),
@@ -474,14 +496,32 @@
         loss: Number(ethers.formatEther(raw[5])),
         guaranteeLocked: Number(ethers.formatEther(raw[6])),
         vouchers: Number(raw[7]),
-        discountFee: Number(ethers.formatEther(await hub.totalDiscountFee())),
+        discountFee: Number(ethers.formatEther(feeWei)),
       };
       const labels = new Map();
       for (const account of this.deployment.accounts || []) labels.set(account.address.toLowerCase(), account.label);
       const labelOf = (address) => labels.get(String(address).toLowerCase()) || util.short(address);
+
+      // 动态成员发现：从 MemberOpened 事件补充部署清单之外的账户
+      const addressSet = new Map();
+      for (const account of this.deployment.accounts || []) {
+        addressSet.set(account.address.toLowerCase(), { key: account.key, label: account.label, address: account.address });
+      }
+      try {
+        const opened = await registry.queryFilter(registry.filters.MemberOpened(), this.deployment.deployedBlock || 0);
+        for (const log of opened) {
+          const address = String(log.args.account).toLowerCase();
+          if (!addressSet.has(address)) {
+            addressSet.set(address, { key: "dynamic", label: `成员 ${util.short(address)}`, address });
+          }
+        }
+      } catch {
+        // 单次事件查询失败不影响直连快照
+      }
+
       const vouchers = [];
       for (let i = 1; i <= Math.min(stats.vouchers, 300); i++) {
-        const v = await hub.voucherOf(i);
+        const v = await hub.voucherOf(i, opts);
         const status = Number(v.status);
         const maturityMs = Number(v.maturity) * 1000;
         vouchers.push({
@@ -491,20 +531,48 @@
           holder: v.holder,
           holderLabel: labelOf(v.holder),
           amount: Number(ethers.formatEther(v.amount)),
+          amountWei: v.amount.toString(),
           guarantee: Number(ethers.formatEther(v.guarantee)),
+          guaranteeWei: v.guarantee.toString(),
           maturity: maturityMs,
           createdAt: Number(v.createdAt) * 1000,
           settledAt: Number(v.settledAt) * 1000,
           status,
-          statusLabel: ["未贴现", "已贴现", "已结清", "已违约"][status] || "未知",
+          statusLabel: ["未贴现", "已贴现", "已结清", "已违约", "待领取（隔离托管）"][status] || "未知",
           tradeHash: v.tradeHash,
-          daysLeft: Math.max(0, Math.ceil((maturityMs - Date.now()) / 86400000)),
-          matured: maturityMs <= Date.now(),
+          parentId: Number(v.parentId),
+          daysLeft: Math.max(0, Math.ceil((maturityMs - chainTime) / 86400000)),
+          matured: maturityMs <= chainTime,
+        });
+      }
+      const orderCount = Number(await hub.discountOrderCount(opts));
+      const discountOrders = [];
+      for (let i = 1; i <= Math.min(orderCount, 300); i++) {
+        const o = await hub.discountOrderOf(i, opts);
+        const deadline = Number(o.deadline) * 1000;
+        discountOrders.push({
+          id: Number(o.id),
+          voucherId: Number(o.voucherId),
+          holder: o.holder,
+          holderLabel: labelOf(o.holder),
+          bank: o.bank,
+          bankLabel: labelOf(o.bank),
+          amount: Number(ethers.formatEther(o.amount)),
+          amountWei: o.amount.toString(),
+          minProceeds: Number(ethers.formatEther(o.minProceeds)),
+          minProceedsWei: o.minProceeds.toString(),
+          deadline,
+          state: o.used ? "used" : o.cancelled ? "cancelled" : chainTime > deadline ? "expired" : "pending",
         });
       }
       const members = [];
-      for (const account of this.deployment.accounts || []) {
-        const member = await registry.memberOf(account.address);
+      for (const account of addressSet.values()) {
+        const [member, balance, claimable] = await Promise.all([
+          registry.memberOf(account.address, opts),
+          token.balanceOf(account.address, opts),
+          hub.claimableBalance(account.address, opts),
+        ]);
+        if (Number(member[3]) === 0) continue;
         members.push({
           key: account.key,
           label: account.label,
@@ -513,21 +581,26 @@
           roleLabel: ["合约账户", "供应商", "核心企业", "银行/保理商", "监管方", "风控", "审计", "管理员"][Number(member[0])],
           kyc: member[1],
           frozen: member[2],
-          balance: Number(ethers.formatEther(await token.balanceOf(account.address))),
+          balance: Number(ethers.formatEther(balance)),
+          balanceWei: balance.toString(),
+          claimableBalance: Number(ethers.formatEther(claimable)),
+          claimableBalanceWei: claimable.toString(),
+          canFreeze: Number(member[0]) === 5 || Number(member[0]) === 7,
         });
       }
-      const signers = await governor.signers();
-      const blockNumber = await provider.getBlockNumber();
+      const signers = await governor.signers(opts);
       return {
         updatedAt: new Date().toISOString(),
-        revision: `direct:${blockNumber}:${stats.vouchers}:${stats.confirmed}:${stats.discounted}:${stats.settled}:${stats.defaulted}`,
+        revision: `direct:${tag}:${stats.vouchers}:${stats.confirmed}:${stats.discounted}:${stats.settled}:${stats.defaulted}:${discountOrders.length}:${members.length}`,
         chain: {
           connected: true,
           chainId: Number(this.deployment.chainId),
-          blockNumber,
+          blockNumber: tag,
+          chainTime,
           rpcUrl: this.deployment.rpcUrl,
         },
         deployment: {
+          mode: this.deployment.mode || "demo",
           hub: c.hub,
           token: c.token,
           registry: c.registry,
@@ -536,22 +609,33 @@
           deployedBlock: this.deployment.deployedBlock,
         },
         stats,
+        statsWei: {
+          confirmed: raw[0].toString(),
+          outstanding: raw[1].toString(),
+          discounted: raw[2].toString(),
+          settled: raw[3].toString(),
+          defaulted: raw[4].toString(),
+          loss: raw[5].toString(),
+          guaranteeLocked: raw[6].toString(),
+          discountFee: feeWei.toString(),
+        },
         token: {
           symbol: "CCY",
-          totalSupply: Number(ethers.formatEther(await token.totalSupply())),
-          totalIssued: Number(ethers.formatEther(await token.totalIssued())),
-          totalBurned: Number(ethers.formatEther(await token.totalBurned())),
-          reserve: Number(ethers.formatEther(await token.reserveBalance())),
-          reserveRatioBps: Number(await token.reserveRatioBps()),
+          totalSupply: Number(ethers.formatEther(await token.totalSupply(opts))),
+          totalIssued: Number(ethers.formatEther(await token.totalIssued(opts))),
+          totalBurned: Number(ethers.formatEther(await token.totalBurned(opts))),
+          reserve: Number(ethers.formatEther(await token.reserveBalance(opts))),
+          reserveRatioBps: Number(await token.reserveRatioBps(opts)),
         },
         governor: {
-          threshold: Number(await governor.threshold()),
-          delay: Number(await governor.delay()),
-          proposalCount: Number(await governor.proposalCount()),
+          threshold: Number(await governor.threshold(opts)),
+          delay: Number(await governor.delay(opts)),
+          proposalCount: Number(await governor.proposalCount(opts)),
           signers: signers.map((address) => ({ address, label: labelOf(address) })),
         },
         members,
         vouchers,
+        discountOrders,
         events: [],
         error: null,
       };

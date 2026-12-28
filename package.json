@@ -6,6 +6,7 @@
   "scripts": {
     "compile": "hardhat compile",
     "test": "hardhat test",
+    "test:security": "node scripts/security-probes.js",
     "test:api": "node scripts/api-test.js",
     "test:smoke": "node scripts/smoke-test.js",
     "chain": "hardhat node",
@@ -17,7 +18,9 @@
     "bench": "node scripts/bench.js",
     "watch": "node scripts/watch-chain.js",
     "web": "node server/server.js",
-    "start": "node scripts/start-all.js"
+    "start": "node scripts/start-all.js",
+    "start:reset": "node scripts/start-all.js --reset",
+    "start:fresh": "node scripts/start-all.js --fresh"
   },
   "devDependencies": {
     "@nomicfoundation/hardhat-chai-matchers": "^2.1.2",

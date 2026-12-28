@@ -40,6 +40,18 @@ async function main() {
     await (await hub.connect(coreSigner).confirmReceivable(supplierSigner.address, CCY(amount), maturity, ethers.id(tag))).wait();
     return Number(await hub.voucherCount());
   };
+  /** 持有人发起贴现申请 → 指定银行凭订单执行，演示真实的两步授权流程 */
+  const requestAndDiscount = async (holder, bank, voucherId, amountCcy) => {
+    const voucher = await hub.voucherOf(voucherId);
+    const amount = CCY(amountCcy);
+    const [fee] = await hub.discountPreview(voucher.coreEnterprise, amount, voucher.maturity);
+    const minProceeds = amount - fee;
+    const nowTs = BigInt((await ethers.provider.getBlock("latest")).timestamp);
+    await (await hub.connect(holder).requestDiscount(voucherId, bank.address, amount, minProceeds, nowTs + 30n * BigInt(DAY))).wait();
+    const orderId = Number(await hub.discountOrderCount());
+    await (await hub.connect(bank).discountVoucher(orderId)).wait();
+    return orderId;
+  };
 
   console.log("1/7 核心企业确权 ...");
   const v1 = await confirm(core1, s1, 1_000_000, 90, "HT-2026-001");
@@ -54,14 +66,14 @@ async function main() {
   const v6 = Number(await hub.voucherCount());
   console.log(`  凭证 #${v1} 剩余 60 万，新凭证 #${v6} 40 万归二级供应商`);
 
-  console.log("3/7 二级供应商向银行贴现 40 万 ...");
-  await (await hub.connect(bank1).discountVoucher(v6, CCY(400_000))).wait();
-  console.log("  凭证 #6 已贴现给银行·钱塘商行");
+  console.log("3/7 二级供应商发起贴现申请，银行·钱塘商行凭订单贴现 40 万 ...");
+  const order1 = await requestAndDiscount(s2, bank1, v6, 400_000);
+  console.log(`  订单 #${order1} 已成交，凭证 #${v6} 贴现给银行·钱塘商行`);
 
-  console.log("4/7 一级供应商部分贴现 20 万 ...");
-  await (await hub.connect(bank2).discountVoucher(v1, CCY(200_000))).wait();
+  console.log("4/7 一级供应商发起贴现申请，银行·之江农商部分贴现 20 万 ...");
+  const order2 = await requestAndDiscount(s1, bank2, v1, 200_000);
   const v7 = Number(await hub.voucherCount());
-  console.log(`  凭证 #${v1} 剩余 40 万在售，新凭证 #${v7} 20 万已贴现给银行·之江农商`);
+  console.log(`  订单 #${order2} 已成交，凭证 #${v1} 剩余 40 万，新凭证 #${v7} 20 万已贴现给银行·之江农商`);
 
   console.log("5/7 核心企业 2 资金链断裂（转走 25 万），准备违约样本 ...");
   await (await token.connect(core2).transfer(bank1.address, CCY(250_000))).wait();

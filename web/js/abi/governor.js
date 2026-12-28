@@ -101,6 +101,25 @@
         "internalType": "address",
         "name": "signer",
         "type": "address"
+      }
+    ],
+    "name": "ApprovalsInvalidated",
+    "type": "event"
+  },
+  {
+    "anonymous": false,
+    "inputs": [
+      {
+        "indexed": true,
+        "internalType": "uint256",
+        "name": "proposalId",
+        "type": "uint256"
+      },
+      {
+        "indexed": true,
+        "internalType": "address",
+        "name": "signer",
+        "type": "address"
       },
       {
         "indexed": false,
@@ -198,6 +217,25 @@
       }
     ],
     "name": "Proposed",
+    "type": "event"
+  },
+  {
+    "anonymous": false,
+    "inputs": [
+      {
+        "indexed": true,
+        "internalType": "uint256",
+        "name": "proposalId",
+        "type": "uint256"
+      },
+      {
+        "indexed": false,
+        "internalType": "uint64",
+        "name": "readyAt",
+        "type": "uint64"
+      }
+    ],
+    "name": "Queued",
     "type": "event"
   },
   {
@@ -399,9 +437,19 @@
             "type": "uint64"
           },
           {
+            "internalType": "uint64",
+            "name": "readyAt",
+            "type": "uint64"
+          },
+          {
             "internalType": "uint256",
             "name": "approvals",
             "type": "uint256"
+          },
+          {
+            "internalType": "bool",
+            "name": "queued",
+            "type": "bool"
           },
           {
             "internalType": "bool",
@@ -527,6 +575,29 @@
       }
     ],
     "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "address[]",
+        "name": "signersToAdd",
+        "type": "address[]"
+      },
+      {
+        "internalType": "address[]",
+        "name": "signersToRemove",
+        "type": "address[]"
+      },
+      {
+        "internalType": "uint256",
+        "name": "newThreshold",
+        "type": "uint256"
+      }
+    ],
+    "name": "updateGovernance",
+    "outputs": [],
+    "stateMutability": "nonpayable",
     "type": "function"
   },
   {

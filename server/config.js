@@ -7,6 +7,7 @@ const path = require("path");
 const ROOT = path.join(__dirname, "..");
 
 const DEFAULTS = {
+  mode: "demo", // demo=本地演示链（含公开测试私钥）；production=正式模式（仅钱包签名）
   server: { host: "127.0.0.1", port: 8787, autoOpen: false },
   chain: {
     rpcUrl: "http://127.0.0.1:8545",
@@ -56,6 +57,7 @@ function loadConfig() {
   if (process.env.RPC_URL) config.chain.rpcUrl = process.env.RPC_URL;
   if (process.env.REPORT_TIME) config.report.time = process.env.REPORT_TIME;
   if (process.env.CHAINHUB_TZ) config.report.timezone = process.env.CHAINHUB_TZ;
+  if (process.env.CHAINHUB_MODE === "production") config.mode = "production";
   config.root = ROOT;
   return config;
 }

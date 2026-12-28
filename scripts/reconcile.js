@@ -54,6 +54,7 @@ async function main() {
       sums.guarantee += voucher.guarantee;
     } else if (status === 2) sums.settled += voucher.amount;
     else if (status === 3) sums.defaulted += voucher.amount;
+    else if (status === 4) sums.settled += voucher.amount; // 隔离托管待领取：核心企业已履约，计入已结清口径
 
     if (status === 0 || status === 1) {
       const coreKey = voucher.coreEnterprise.toLowerCase();
@@ -97,10 +98,14 @@ async function main() {
     `合约锁定 ${fmt(guaranteeLocked)} = 未结清凭证保证金之和 ${fmt(sums.guarantee)}`
   );
   const hubBalance = await token.balanceOf(core.contracts.hub);
+  let claimableSum = 0n;
+  for (const account of core.accounts) {
+    claimableSum += await hub.claimableBalance(account.address);
+  }
   check(
     "保证金专户余额",
-    hubBalance >= guaranteeLocked,
-    `枢纽合约余额 ${fmt(hubBalance)} ≥ 锁定保证金 ${fmt(guaranteeLocked)}`
+    hubBalance >= guaranteeLocked + claimableSum,
+    `枢纽合约余额 ${fmt(hubBalance)} ≥ 锁定保证金 ${fmt(guaranteeLocked)} + 隔离托管待领取 ${fmt(claimableSum)}`
   );
 
   // 4. 核心企业应付

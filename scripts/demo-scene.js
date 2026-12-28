@@ -55,6 +55,16 @@ async function main() {
   const latest = await ethers.provider.getBlock("latest");
   const base = BigInt(latest.timestamp);
   const maturityIn = (days) => base + BigInt(days) * BigInt(DAY);
+  const requestAndDiscount = async (holder, bank, voucherId, amountCcy) => {
+    const voucher = await hub.voucherOf(voucherId);
+    const amount = CCY(amountCcy);
+    const [fee] = await hub.discountPreview(voucher.coreEnterprise, amount, voucher.maturity);
+    const nowTs = BigInt((await ethers.provider.getBlock("latest")).timestamp);
+    await (await hub.connect(holder).requestDiscount(voucherId, bank.address, amount, amount - fee, nowTs + 30n * BigInt(DAY))).wait();
+    const orderId = Number(await hub.discountOrderCount());
+    await (await hub.connect(bank).discountVoucher(orderId)).wait();
+    return orderId;
+  };
   const advance = async (seconds) => {
     await network.provider.send("evm_increaseTime", [seconds]);
     await network.provider.send("evm_mine", []);
@@ -127,8 +137,10 @@ async function main() {
   console.log("\n[04] 银行贴现（资金端按风险定价）");
   const bank1Before = await token.balanceOf(bank1.address);
   const s2Before = await token.balanceOf(s2.address);
-  const discountTx = await hub.connect(bank1).discountVoucher(v4, CCY(300_000));
-  const discountReceipt = await discountTx.wait();
+  const order1 = await requestAndDiscount(s2, bank1, v4, 300_000);
+  ok(`二级供应商发起贴现申请 #${order1}，银行凭订单执行（未经持有人申请无法贴现）`);
+  const discountEvent = (await hub.queryFilter(hub.filters.VoucherDiscounted(v4, bank1.address))).slice(-1)[0];
+  const discountReceipt = await discountEvent.getTransactionReceipt();
   const discountBlock = await ethers.provider.getBlock(discountReceipt.blockNumber);
   const secondsLeft = (await hub.voucherOf(v4)).maturity - BigInt(discountBlock.timestamp);
   const expectedFee = (CCY(300_000) * 600n * secondsLeft) / (10_000n * 365n * BigInt(DAY));
@@ -141,16 +153,20 @@ async function main() {
     throw new Error("银行付款与预期不一致");
   }
   const bank2Before = await token.balanceOf(bank2.address);
-  await (await hub.connect(bank2).discountVoucher(v1, CCY(200_000))).wait();
+  const order2 = await requestAndDiscount(s1, bank2, v1, 200_000);
   const v6 = Number(await hub.voucherCount());
-  ok(`银行·之江农商部分贴现凭证 #${v1} 20 万（新凭证 #${v6}），剩余 40 万仍可继续流转`);
+  ok(`一级供应商申请 #${order2}，银行·之江农商部分贴现凭证 #${v1} 20 万（新凭证 #${v6}），剩余 40 万仍可继续流转`);
   await expectRevert(
-    () => hub.connect(s1).discountVoucher(v1, CCY(1)),
-    "供应商冒充银行贴现"
+    () => hub.connect(s1).discountVoucher(order2),
+    "供应商冒充银行执行贴现订单"
   );
   await expectRevert(
-    () => hub.connect(bank2).discountVoucher(v4, CCY(1)),
-    "对已贴现凭证重复贴现"
+    () => hub.connect(bank1).discountVoucher(order2),
+    "非订单指定银行执行贴现"
+  );
+  await expectRevert(
+    () => hub.connect(bank2).discountVoucher(order2),
+    "订单重复成交"
   );
 
   // ---------------------------------------------------------------- 05
