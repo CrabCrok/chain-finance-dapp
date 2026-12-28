@@ -221,6 +221,92 @@ class ChainIndex {
     return this.events;
   }
 
+  formatVoucher(voucher, now) {
+    const status = Number(voucher.status);
+    const maturityMs = Number(voucher.maturity) * 1000;
+    const daysLeft = Math.max(0, Math.ceil((maturityMs - now) / 86400000));
+    return {
+      id: Number(voucher.id),
+      coreEnterprise: voucher.coreEnterprise,
+      coreLabel: this.labelOf(voucher.coreEnterprise),
+      holder: voucher.holder,
+      holderLabel: this.labelOf(voucher.holder),
+      amount: toNumber(voucher.amount),
+      amountWei: voucher.amount.toString(),
+      guarantee: toNumber(voucher.guarantee),
+      guaranteeWei: voucher.guarantee.toString(),
+      maturity: maturityMs,
+      createdAt: Number(voucher.createdAt) * 1000,
+      settledAt: Number(voucher.settledAt) * 1000,
+      status,
+      statusLabel: STATUS_LABELS[status] || "未知",
+      tradeHash: voucher.tradeHash,
+      parentId: Number(voucher.parentId),
+      daysLeft,
+      matured: maturityMs <= now,
+    };
+  }
+
+  formatOrder(order, now) {
+    const deadline = Number(order.deadline) * 1000;
+    let state = "pending";
+    if (order.used) state = "used";
+    else if (order.cancelled) state = "cancelled";
+    else if (now > deadline) state = "expired";
+    return {
+      id: Number(order.id),
+      voucherId: Number(order.voucherId),
+      holder: order.holder,
+      holderLabel: this.labelOf(order.holder),
+      bank: order.bank,
+      bankLabel: this.labelOf(order.bank),
+      amount: toNumber(order.amount),
+      amountWei: order.amount.toString(),
+      minProceeds: toNumber(order.minProceeds),
+      minProceedsWei: order.minProceeds.toString(),
+      deadline,
+      state,
+    };
+  }
+
+  /** 全量分页查询：不受快照最近 300 条展示上限影响，固定区块 tag 保证口径一致 */
+  async pageItems(kind, page, pageSize) {
+    if (!this.hub || !this.provider) throw new Error("索引尚未连接链节点");
+    const anchor = await this.provider.getBlock("latest");
+    const opts = { blockTag: anchor.number };
+    const total = kind === "vouchers" ? Number((await this.hub.stats(opts))[7]) : Number(await this.hub.discountOrderCount(opts));
+    const start = Math.max(1, (page - 1) * pageSize + 1);
+    const end = Math.min(total, page * pageSize);
+    const ids = [];
+    for (let id = start; id <= end; id++) ids.push(id);
+    const raw = await Promise.all(
+      ids.map((id) => (kind === "vouchers" ? this.hub.voucherOf(id, opts) : this.hub.discountOrderOf(id, opts)))
+    );
+    const now = anchor.timestamp * 1000;
+    return {
+      items: raw.map((item) => (kind === "vouchers" ? this.formatVoucher(item, now) : this.formatOrder(item, now))),
+      total,
+      page,
+      pageSize,
+    };
+  }
+
+  /** 按银行地址聚合完整贴现成交历史，供「我的」页展示本行业绩而非全平台汇总 */
+  bankMetrics() {
+    const result = {};
+    for (const event of this.events) {
+      if (event.type !== "VoucherDiscounted") continue;
+      const key = String(event.bank || "").toLowerCase();
+      if (!key) continue;
+      const item = result[key] || (result[key] = { count: 0, discounted: 0, discountFee: 0, discountFeeWei: "0" });
+      item.count += 1;
+      item.discounted += Number(event.amount || 0);
+      item.discountFee += Number(event.fee || 0);
+      item.discountFeeWei = (BigInt(item.discountFeeWei) + BigInt(event.feeWei || "0")).toString();
+    }
+    return result;
+  }
+
   /** 按时间区间筛选事件；无有效时间的事件视为兼容项保留 */
   eventsInWindow(fromMs, toMs) {
     return this.events.filter((event) => {
@@ -492,6 +578,7 @@ class ChainIndex {
       vouchers: Number(rawStats[7]),
       discountFee: toNumber(discountFee),
     };
+    this.orderTotal = Number(orderCount);
     this.statsWei = {
       confirmed: rawStats[0].toString(),
       outstanding: rawStats[1].toString(),
@@ -503,61 +590,21 @@ class ChainIndex {
       discountFee: discountFee.toString(),
     };
 
-    const voucherCount = Math.min(this.stats.vouchers, 300);
+    // 快照只展示最近 300 条，保证第 301 条之后的新业务总能出现；完整查询走分页接口
+    const voucherTotal = Number(this.stats.vouchers);
+    const voucherStart = Math.max(1, voucherTotal - SNAPSHOT_EVENTS + 1);
     const rawVouchers = await Promise.all(
-      Array.from({ length: voucherCount }, (_, index) => this.hub.voucherOf(index + 1, opts))
+      Array.from({ length: voucherTotal - voucherStart + 1 }, (_, index) => this.hub.voucherOf(voucherStart + index, opts))
     );
     const now = this.chainTime;
-    this.vouchers = rawVouchers.map((voucher) => {
-      const status = Number(voucher.status);
-      const maturityMs = Number(voucher.maturity) * 1000;
-      const daysLeft = Math.max(0, Math.ceil((maturityMs - now) / 86400000));
-      return {
-        id: Number(voucher.id),
-        coreEnterprise: voucher.coreEnterprise,
-        coreLabel: this.labelOf(voucher.coreEnterprise),
-        holder: voucher.holder,
-        holderLabel: this.labelOf(voucher.holder),
-        amount: toNumber(voucher.amount),
-        amountWei: voucher.amount.toString(),
-        guarantee: toNumber(voucher.guarantee),
-        guaranteeWei: voucher.guarantee.toString(),
-        maturity: maturityMs,
-        createdAt: Number(voucher.createdAt) * 1000,
-        settledAt: Number(voucher.settledAt) * 1000,
-        status,
-        statusLabel: STATUS_LABELS[status] || "未知",
-        tradeHash: voucher.tradeHash,
-        parentId: Number(voucher.parentId),
-        daysLeft,
-        matured: maturityMs <= now,
-      };
-    });
+    this.vouchers = rawVouchers.map((voucher) => this.formatVoucher(voucher, now));
 
+    const orderTotal = Number(orderCount);
+    const orderStart = Math.max(1, orderTotal - SNAPSHOT_EVENTS + 1);
     const rawOrders = await Promise.all(
-      Array.from({ length: Math.min(Number(orderCount), 300) }, (_, index) => this.hub.discountOrderOf(index + 1, opts))
+      Array.from({ length: orderTotal - orderStart + 1 }, (_, index) => this.hub.discountOrderOf(orderStart + index, opts))
     );
-    this.discountOrders = rawOrders.map((order) => {
-      const deadline = Number(order.deadline) * 1000;
-      let state = "pending";
-      if (order.used) state = "used";
-      else if (order.cancelled) state = "cancelled";
-      else if (now > deadline) state = "expired";
-      return {
-        id: Number(order.id),
-        voucherId: Number(order.voucherId),
-        holder: order.holder,
-        holderLabel: this.labelOf(order.holder),
-        bank: order.bank,
-        bankLabel: this.labelOf(order.bank),
-        amount: toNumber(order.amount),
-        amountWei: order.amount.toString(),
-        minProceeds: toNumber(order.minProceeds),
-        minProceedsWei: order.minProceeds.toString(),
-        deadline,
-        state,
-      };
-    });
+    this.discountOrders = rawOrders.map((order) => this.formatOrder(order, now));
 
     this.tokenInfo = {
       symbol: "CCY",
@@ -690,7 +737,10 @@ class ChainIndex {
       governor: this.governorInfo || { threshold: 0, delay: 0, proposalCount: 0, signers: [] },
       members: this.members,
       vouchers: this.vouchers,
+      voucherTotal: this.stats ? this.stats.vouchers : 0,
       discountOrders: this.discountOrders,
+      discountOrderTotal: this.orderTotal || 0,
+      bankMetrics: this.bankMetrics(),
       allEventsCount: this.events.length,
       events: this.events.slice(-SNAPSHOT_EVENTS).reverse(),
       error: this.lastError,

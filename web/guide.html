@@ -107,7 +107,7 @@
         <ol class="g-steps">
           <li><div class="g-step-title">供应商拆分</div>切换到一级供应商，进入「我的」，找到刚确权的凭证，点「拆分转让」，选择二级供应商、填写部分金额（如 40000），确认。</li>
           <li><div class="g-step-title">看到什么</div>原凭证面值减少、保证金按比例缩减；生成一张新凭证归二级供应商，编号更大，状态仍为「未贴现」。若转出方被冻结或 KYC 失效，转让按钮禁用且合约拒绝。</li>
-          <li><div class="g-step-title">持有人发起贴现申请</div>切换到凭证持有人（如二级供应商），在「我的贴现申请 / 待执行订单」中点「申请贴现」，输入金额、最低实收、指定银行与有效期（默认 7 天），确认。订单是一次性授权，发出 <code>DiscountRequested</code> 事件，可撤销。</li>
+          <li><div class="g-step-title">持有人发起贴现申请</div>切换到凭证持有人（如二级供应商），在凭证上点「申请贴现」，<strong>从「指定银行」下拉框选择一家银行</strong>（如钱塘商行），输入金额、最低实收（自动预留 0.5% 余量）与有效期（默认 7 天），确认。<strong>每笔申请只生成 1 笔指定该银行的订单</strong>，不会给其他银行自动生成；订单是一次性授权，发出 <code>DiscountRequested</code> 事件，可撤销。</li>
           <li><div class="g-step-title">银行凭订单执行</div>切换到<strong>订单指定的银行</strong>，在「待执行 / 历史贴现申请」面板中核对金额、最低实收与试算扣息后点「执行贴现」。非指定银行、过期订单、重复成交都会被合约拒绝。</li>
           <li><div class="g-step-title">看到什么</div>凭证状态变为「已贴现」，持有人变为银行；供应商 CCY 余额增加（面值减贴息）；银行余额减少；链上出现 <code>VoucherDiscounted</code> 事件。</li>
         </ol>
@@ -122,8 +122,8 @@
         </div>
         <ol class="g-steps">
           <li><div class="g-step-title">到期结算</div>凭证到期后，任何人（供应商、银行、管理员）都可以点「到期结算」。合约先尝试从核心企业划款：成功则结清并把保证金退回核心企业。</li>
-          <li><div class="g-step-title">隔离托管（收款方被冻结）</div>如果收款人被冻结或 KYC 失效，合约不会绕开冻结规则、也不认定核心企业违约：付款记入隔离托管待领取余额（状态 4，<code>VoucherHeld</code>），保证金退回核心企业；解冻且 KYC 恢复后，收款人本人点「领取隔离托管款」（<code>claimWithheld</code>）。</li>
-          <li><div class="g-step-title">违约处置</div>如果核心企业余额不足或未授权，宽限期（默认 7 天）内会失败回滚；超过宽限期再触发，合约判定违约，把该凭证锁定的保证金赔付给持有人，剩余部分记为损失。结算币全局暂停不认定违约。</li>
+          <li><div class="g-step-title">隔离托管（收款方被冻结）</div>如果收款人被冻结或 KYC 失效，合约不会绕开冻结规则、也不认定核心企业违约：付款记入隔离托管待领取余额（状态 4，<code>VoucherHeld</code>），保证金退回核心企业；解冻且 KYC 恢复后，「我的」页直接读取链上 <code>claimableBalance</code> 显示待领取额与「领取隔离托管款」按钮，收款人本人点击即可到账（<code>claimWithheld</code>）。</li>
+          <li><div class="g-step-title">违约处置</div>只有核心企业<strong>余额不足</strong>且超过宽限期（默认 7 天）才判定信用违约，保证金赔付持有人，剩余部分记为损失。全局暂停（<code>PaymentFailed</code>）、债务人冻结 / KYC 失效（<code>CoreRestricted</code>）、扣款授权不足（<code>CoreApprovalInsufficient</code>）均属通道或风控限制，不推进状态、不判违约、保证金继续锁定。</li>
           <li><div class="g-step-title">看到什么</div>总览页「已结清」「违约损失」「保证金锁定」变化；链上账本出现 <code>VoucherSettled</code>、<code>VoucherHeld</code>、<code>WithheldClaimed</code> 或 <code>VoucherDefaulted</code> 事件。</li>
         </ol>
         <div class="g-expect">预期：已结清/已违约凭证不能再转让或贴现；违约凭证的保证金归零；对账脚本 <code>npm run reconcile</code> 仍全部通过；管理员不能通过 <code>redeem</code> 销毁托管专户资金。</div>
@@ -239,7 +239,7 @@
           </details>
           <details>
             <summary>为什么有些按钮不出现？</summary>
-            <p>按钮按链上角色与状态显示：只有核心企业能确权，只有凭证持有人能拆分与发起贴现申请，只有订单指定的银行能执行贴现，只有管理员能开户/KYC，只有风控或管理员能冻结成员（审计不能冻结），只有治理签名人能发起和审批提案。账户被冻结、KYC 失效或连接错账户时按钮同样禁用，交易也会被合约拒绝。</p>
+            <p>按钮按<strong>当前连接账户</strong>的链上权限与状态显示：只有核心企业能确权，只有凭证持有人能拆分与发起贴现申请，只有订单指定的银行能执行贴现，只有管理员能开户/KYC，只有风控或管理员能冻结 / 解冻成员（审计不能冻结，且按钮不再按被操作成员的能力显示），只有治理签名人能发起和审批提案。账户被冻结、KYC 失效或未连接钱包时按钮同样禁用，交易也会被合约拒绝。</p>
           </details>
           <details>
             <summary>CCY 是什么？和 ETH 有什么区别？</summary>
@@ -277,11 +277,12 @@
           <p><code>npm run start -- --reset</code> 重置演示（建链 → 部署 → 播种 → 起服务）</p>
           <p><code>npm run start</code> 恢复服务（不重新部署，核验链与服务一致）</p>
           <p><code>npm run start -- --fresh</code> 强制新链</p>
-          <p><code>npm test -- --no-compile</code> 合约单测（52 项）</p>
-          <p><code>npm run test:security</code> 独立安全边界复现（10 项，进程内临时链）</p>
-          <p><code>npm run test:api</code> 接口回归（12 项）</p>
+          <p><code>npm test -- --no-compile</code> 合约单测（54 项）</p>
+          <p><code>npm run test:security</code> 独立安全边界复现（14 项，进程内临时链）</p>
+          <p><code>npm run test:api</code> 接口回归（14 项）</p>
+          <p><code>npm run claim:e2e</code> 浏览器端隔离托管领取端到端（会推进链时间，测试后建议重置演示）</p>
           <p><code>npm run demo</code> 完整业务场景（37 项断言，需空链）</p>
-          <p><code>npm run reconcile</code> 日终试算平衡（11 项恒等式）</p>
+          <p><code>npm run reconcile</code> 日终试算平衡（11 项恒等式，固定区块读取）</p>
           <p><code>npm run adversarial</code> 对抗演示（中心化篡改 vs 链上拦截）</p>
           <p><code>npm run bench</code> 延迟基准（读 / 写 / 索引三段）</p>
           <p><code>npm run watch -- --tail=48</code> 终端区块观察器（从创世块回放整条链）</p>

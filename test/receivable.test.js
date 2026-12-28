@@ -779,6 +779,35 @@ describe("链易融 · 多级应收账款确权与流转", function () {
       expect((await hub.voucherOf(data.id)).status).to.equal(STATUS_SETTLED);
     });
 
+    it("债务人被冻结或扣款授权不足时不认定违约，解冻/补足授权后可正常结清", async function () {
+      const hubAddress = await hub.getAddress();
+      const data = await confirm(core1, s1, CCY(100_000), 1);
+      await ethers.provider.send("evm_increaseTime", [10 * 86400]);
+      await ethers.provider.send("evm_mine", []);
+
+      await registry.connect(risk).freeze(core1.address);
+      await expect(hub.settleVoucher(data.id))
+        .to.be.revertedWithCustomError(hub, "CoreRestricted")
+        .withArgs(core1.address);
+      expect((await hub.voucherOf(data.id)).status).to.equal(STATUS_ACTIVE);
+      expect(await hub.totalDefaulted()).to.equal(0n);
+      expect(await hub.totalGuaranteeLocked()).to.equal(CCY(20_000));
+
+      await registry.connect(admin).unfreeze(core1.address);
+      await token.connect(core1).approve(hubAddress, 0);
+      await expect(hub.settleVoucher(data.id))
+        .to.be.revertedWithCustomError(hub, "CoreApprovalInsufficient")
+        .withArgs(core1.address);
+      expect((await hub.voucherOf(data.id)).status).to.equal(STATUS_ACTIVE);
+      expect(await hub.totalDefaulted()).to.equal(0n);
+
+      await token.connect(core1).approve(hubAddress, ethers.MaxUint256);
+      await hub.settleVoucher(data.id);
+      expect((await hub.voucherOf(data.id)).status).to.equal(STATUS_SETTLED);
+      expect(await hub.totalDefaulted()).to.equal(0n);
+      expect(await hub.totalGuaranteeLocked()).to.equal(0n);
+    });
+
     it("时间锁从审批达标后起算：提前等待再审批不能立刻执行", async function () {
       const data = hub.interface.encodeFunctionData("setDiscountRate", [core1.address, 900]);
       await governor.connect(admin).propose(await hub.getAddress(), 0, data);
@@ -829,6 +858,37 @@ describe("链易融 · 多级应收账款确权与流转", function () {
       await governor.execute(restoreId);
       expect(await governor.signerCount()).to.equal(3n);
       expect(await governor.threshold()).to.equal(2n);
+    });
+
+    it("提高治理阈值后，旧提案按新阈值重新达标并重新起算时间锁", async function () {
+      const govAddress = await governor.getAddress();
+      // 提案 1 在 2/3 下先入队并等待一半时间
+      await governor.propose(await hub.getAddress(), 0, hub.interface.encodeFunctionData("setDiscountRate", [core1.address, 900]));
+      await governor.approve(1);
+      await governor.connect(risk).approve(1);
+      expect((await governor.proposalOf(1)).queued).to.equal(true);
+      await ethers.provider.send("evm_increaseTime", [1800]);
+      await ethers.provider.send("evm_mine", []);
+
+      // 提案 2 将阈值提高到 3；执行后提案 1 票数不足，必须出队清零 readyAt
+      await governor.propose(govAddress, 0, governor.interface.encodeFunctionData("setThreshold", [3]));
+      await governor.approve(2);
+      await governor.connect(risk).approve(2);
+      await ethers.provider.send("evm_increaseTime", [3601]);
+      await ethers.provider.send("evm_mine", []);
+      await governor.execute(2);
+      expect(await governor.threshold()).to.equal(3n);
+      expect((await governor.proposalOf(1)).queued).to.equal(false);
+      expect((await governor.proposalOf(1)).readyAt).to.equal(0n);
+
+      // 补第三票后按新阈值重新入队，时间锁从头起算
+      await governor.connect(auditor).approve(1);
+      expect((await governor.proposalOf(1)).queued).to.equal(true);
+      await expect(governor.execute(1)).to.be.revertedWithCustomError(governor, "TooEarly");
+      await ethers.provider.send("evm_increaseTime", [3601]);
+      await ethers.provider.send("evm_mine", []);
+      await governor.execute(1);
+      expect(await hub.discountRateBps(core1.address)).to.equal(900);
     });
   });
 });

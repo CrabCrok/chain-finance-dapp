@@ -97,6 +97,29 @@ async function main() {
     return `链时间 ${new Date(payload.chain.chainTime).toISOString().slice(0, 19)} ｜ 订单 ${payload.discountOrders.length} 笔`;
   });
 
+  await check("快照扩展：银行按地址聚合业绩与全量总数", async () => {
+    const { status, payload } = await json("/api/snapshot");
+    assert(status === 200, `HTTP ${status}`);
+    assert(payload.bankMetrics && typeof payload.bankMetrics === "object", "缺少 bankMetrics");
+    assert(Number(payload.voucherTotal || 0) >= (payload.vouchers || []).length, "凭证总数小于展示条数");
+    assert(Number(payload.discountOrderTotal || 0) >= (payload.discountOrders || []).length, "订单总数小于展示条数");
+    return `银行指标 ${Object.keys(payload.bankMetrics).length} 个 ｜ 凭证 ${payload.voucherTotal} ｜ 订单 ${payload.discountOrderTotal}`;
+  });
+
+  await check("分页接口：凭证与订单按页读取且总数一致", async () => {
+    const base = await json("/api/snapshot");
+    for (const [path, key, totalKey] of [
+      ["/api/vouchers?page=1&pageSize=2", "items", "voucherTotal"],
+      ["/api/discount-orders?page=1&pageSize=2", "items", "discountOrderTotal"],
+    ]) {
+      const { status, payload } = await json(path);
+      assert(status === 200, `${path} HTTP ${status}`);
+      assert(Array.isArray(payload[key]) && payload[key].length <= 2, `${path} 分页长度错误`);
+      assert(Number(payload.total) === Number(base.payload[totalKey]), `${path} 总数与快照不一致`);
+    }
+    return "两个分页接口总数与快照一致";
+  });
+
   await check("日报口径：累计贴息取 discountFee 而非累计贴现本金", async () => {
     const ReportCore = require("../web/js/report-core.js");
     const { metrics } = ReportCore.summarize({

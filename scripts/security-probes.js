@@ -148,6 +148,59 @@ async function main() {
     return `阈值已原子收敛为 ${threshold}/${signers}，治理未锁死`;
   });
 
+  await probe("债务人被冻结时到期结算不记信用违约", async () => {
+    await registry.freeze(core.address);
+    await network.provider.send("evm_setNextBlockTimestamp", [Number(maturity + 8n * BigInt(DAY))]);
+    await network.provider.send("evm_mine");
+    const err = await expectRevert(() => hub.settleVoucher(1), "CoreRestricted");
+    if (Number((await hub.voucherOf(1)).status) !== 0 || await hub.totalDefaulted() !== 0n) {
+      throw new Error("被冻结的债务人被误判违约");
+    }
+    return err;
+  });
+
+  await probe("债务人扣款授权不足时不记信用违约", async () => {
+    await token.connect(core).approve(hubAddress, 0);
+    await network.provider.send("evm_setNextBlockTimestamp", [Number(maturity + 8n * BigInt(DAY))]);
+    await network.provider.send("evm_mine");
+    const err = await expectRevert(() => hub.settleVoucher(1), "CoreApprovalInsufficient");
+    if (Number((await hub.voucherOf(1)).status) !== 0 || await hub.totalDefaulted() !== 0n) {
+      throw new Error("授权不足被误判违约");
+    }
+    return err;
+  });
+
+  await probe("提高治理阈值后沿用旧时间锁立即执行", async () => {
+    await governor.propose(hubAddress, 0, hub.interface.encodeFunctionData("setDiscountRate", [core.address, 900]));
+    await governor.approve(1);
+    await governor.connect(risk).approve(1);
+    await network.provider.send("evm_increaseTime", [1800]);
+    await network.provider.send("evm_mine");
+    await governor.propose(await governor.getAddress(), 0, governor.interface.encodeFunctionData("setThreshold", [3]));
+    await governor.approve(2);
+    await governor.connect(risk).approve(2);
+    await network.provider.send("evm_increaseTime", [3601]);
+    await network.provider.send("evm_mine");
+    await governor.execute(2);
+    await governor.connect(auditor).approve(1);
+    return expectRevert(() => governor.execute(1), "TooEarly");
+  });
+
+  await probe("日报单列隔离托管与领取指标", async () => {
+    const { metrics } = ReportCore.summarize({
+      events: [
+        { type: "VoucherHeld", amount: 1000 },
+        { type: "WithheldClaimed", amount: 1000 },
+      ],
+      stats: { settled: 1000 },
+      vouchers: [],
+    });
+    if (metrics.settledCount !== 0 || metrics.heldCount !== 1 || metrics.claimedCount !== 1 || metrics.heldAmount !== 1000) {
+      throw new Error("日报隔离托管指标映射错误");
+    }
+    return "held=1/1000, claimed=1/1000, settledCount=0（不重复计入结清）";
+  });
+
   await probe("日报累计贴息字段映射", async () => {
     const { metrics } = ReportCore.summarize({
       events: [],

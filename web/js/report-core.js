@@ -65,6 +65,10 @@
       discountFee: 0,
       settledCount: 0,
       settledAmount: 0,
+      heldCount: 0,
+      heldAmount: 0,
+      claimedCount: 0,
+      claimedAmount: 0,
       defaultCount: 0,
       defaultAmount: 0,
       guaranteePaid: 0,
@@ -93,6 +97,14 @@
         case "VoucherSettled":
           metrics.settledCount += 1;
           metrics.settledAmount += number(event.amount);
+          break;
+        case "VoucherHeld":
+          metrics.heldCount += 1;
+          metrics.heldAmount += number(event.amount);
+          break;
+        case "WithheldClaimed":
+          metrics.claimedCount += 1;
+          metrics.claimedAmount += number(event.amount);
           break;
         case "VoucherDefaulted":
           metrics.defaultCount += 1;
@@ -155,7 +167,7 @@
       `**流转与贴现**：当日拆分转让 ${metrics.transferCount} 笔（${fmtAmount(metrics.transferAmount)} CCY），银行贴现 ${metrics.discountCount} 笔（${fmtAmount(metrics.discountAmount)} CCY，贴息 ${fmtAmount(metrics.discountFee)} CCY）。`
     );
     lines.push(
-      `**兑付与违约**：当日结清 ${metrics.settledCount} 笔（${fmtAmount(metrics.settledAmount)} CCY），违约 ${metrics.defaultCount} 笔（${fmtAmount(metrics.defaultAmount)} CCY），保证金赔付 ${fmtAmount(metrics.guaranteePaid)} CCY，损失 ${fmtAmount(metrics.loss)} CCY。`
+      `**兑付与违约**：当日结清 ${metrics.settledCount} 笔（${fmtAmount(metrics.settledAmount)} CCY），转隔离托管 ${metrics.heldCount} 笔（${fmtAmount(metrics.heldAmount)} CCY），托管领取 ${metrics.claimedCount} 笔（${fmtAmount(metrics.claimedAmount)} CCY），违约 ${metrics.defaultCount} 笔（${fmtAmount(metrics.defaultAmount)} CCY），保证金赔付 ${fmtAmount(metrics.guaranteePaid)} CCY，损失 ${fmtAmount(metrics.loss)} CCY。`
     );
     lines.push(
       `**风险观察**：累计违约率 ${fmtPct(metrics.defaultRate)}，未到期凭证集中度 ${fmtPct(metrics.concentration)}，已到期未结清 ${metrics.maturedPending} 笔，7 天内到期 ${metrics.dueSoon} 笔。`
@@ -205,8 +217,10 @@
     lines.push("## 五、到期兑付与违约");
     lines.push("");
     lines.push(
-      `当日结清 **${metrics.settledCount}** 笔、${fmtAmount(metrics.settledAmount)} CCY；违约 **${metrics.defaultCount}** 笔、${fmtAmount(metrics.defaultAmount)} CCY，其中保证金赔付 ${fmtAmount(metrics.guaranteePaid)} CCY，剩余损失 ${fmtAmount(metrics.loss)} CCY。`
+      `当日结清 **${metrics.settledCount}** 笔、${fmtAmount(metrics.settledAmount)} CCY；转隔离托管 **${metrics.heldCount}** 笔、${fmtAmount(metrics.heldAmount)} CCY；托管领取 **${metrics.claimedCount}** 笔、${fmtAmount(metrics.claimedAmount)} CCY；违约 **${metrics.defaultCount}** 笔、${fmtAmount(metrics.defaultAmount)} CCY，其中保证金赔付 ${fmtAmount(metrics.guaranteePaid)} CCY，剩余损失 ${fmtAmount(metrics.loss)} CCY。`
     );
+    lines.push("");
+    lines.push("> 口径：收款人被冻结 / KYC 失效时，核心企业履约款转入隔离托管待领取，记为 VoucherHeld 而不计入当日直接结清笔数；解冻后领取记为 WithheldClaimed，不重复计入结清。链上累计已结清 totalSettled 包含已履约转托管的金额。");
     lines.push("");
     lines.push("## 六、风险观察");
     lines.push("");

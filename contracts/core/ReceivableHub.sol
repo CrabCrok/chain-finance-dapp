@@ -16,6 +16,8 @@ interface ISettlementToken {
 
     function transferFrom(address from, address to, uint256 value) external returns (bool);
 
+    function allowance(address owner, address spender) external view returns (uint256);
+
     function paused() external view returns (bool);
 }
 
@@ -198,6 +200,8 @@ contract ReceivableHub {
     error CreditLimitExceeded(uint256 limit, uint256 current, uint256 requested);
     error GuaranteeTransferFailed();
     error PaymentFailed();
+    error CoreRestricted(address coreEnterprise);
+    error CoreApprovalInsufficient(address coreEnterprise);
     error VoucherMatured();
     error NotMatured();
     error RateNotSet(address coreEnterprise);
@@ -513,7 +517,8 @@ contract ReceivableHub {
     /**
      * @notice 到期后任何人都可触发：先尝试让核心企业付款；
      *         付款成功则结清并退还保证金；若持有人冻结 / KYC 失效，则核心企业付款进入隔离托管，
-     *         保留债权归属而不误判违约；仅当核心企业自身付款失败且已过宽限期才判定违约。
+     *         保留债权归属而不误判违约；仅当核心企业信用不足（余额不足且已过宽限期）才判定违约。
+     *         全局暂停、债务人冻结 / KYC 失效、扣款授权不足均属于通道或风控限制，不认定为违约。
      * @return settled true=正常结清或托管待领取，false=违约赔付
      */
     function settleVoucher(uint256 voucherId) external nonReentrant returns (bool settled) {
@@ -523,6 +528,11 @@ contract ReceivableHub {
         if (block.timestamp < voucher.maturity) revert NotMatured();
         // 全局暂停属于结算通道不可用的临时状态，不能据此认定核心企业违约
         if (token.paused()) revert PaymentFailed();
+        address core = voucher.coreEnterprise;
+        // 债务人冻结 / KYC 失效是风控限制，即便余额充足也不得记为信用违约
+        if (registry.isFrozen(core) || !registry.isKyc(core)) revert CoreRestricted(core);
+        // 扣款授权不足属于通道配置问题，须由核心企业补足授权后重试，不认定违约
+        if (token.allowance(core, address(this)) < voucher.amount) revert CoreApprovalInsufficient(core);
 
         bool holderBlocked = registry.isFrozen(voucher.holder) || !registry.isKyc(voucher.holder);
         bool paid = false;

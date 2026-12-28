@@ -502,7 +502,10 @@
           </div>`;
       })
       .join("");
-    const title = role === ROLE.BANK ? "待执行 / 历史贴现申请（银行工作台）" : "我的贴现申请（持有人授权）";
+    const title =
+      role === ROLE.BANK
+        ? "待执行 / 历史贴现申请（银行工作台 · 仅显示指定本行的订单）"
+        : "我的贴现申请（持有人授权 · 每笔订单仅指定 1 家银行）";
     return `
       <div class="card" style="margin-bottom:18px">
         <div class="card-head"><h3>${title}</h3><span class="kicker">${visible.length} 笔</span></div>
@@ -544,7 +547,7 @@
     let roleHint = "";
     if (state.account) {
       if (role === ROLE.BANK) {
-        roleHint = "银行工作台：银行为指定机构，不能未经持有人同意直接贴现。请等待供应商在凭证上发起「申请贴现」，然后在下方「贴现申请」面板中按订单执行；贴现款 = 面值 − 按核心企业风险定价的贴息。";
+        roleHint = "银行工作台：持有人申请贴现时从下拉框指定一家银行，每笔申请只生成 1 笔订单；下方「贴现申请」面板只显示指定本行的订单，非指定银行看不到也无权执行。按订单执行后贴现款 = 面值 − 按核心企业风险定价的贴息。";
       } else if (role === ROLE.CORE) {
         roleHint = "核心企业工作台：确权应付账款时按保证金比例锁定 20% 备付，到期由核心企业兑付；授信额度与已用余额见「我的」页。";
       } else if (role === ROLE.SUPPLIER) {
@@ -572,6 +575,11 @@
       <div class="toolbar">
         <div class="chip-group">${chips}</div>
       </div>
+      ${
+        Number(snapshot.voucherTotal || 0) > vouchers.length
+          ? `<div class="hint-box" style="margin-bottom:14px">当前展示最近 ${vouchers.length} 张凭证（共 ${snapshot.voucherTotal} 张）；完整明细可通过 <code>/api/vouchers?page=1&amp;pageSize=50</code> 分页查询，统计与对账不受展示上限影响。</div>`
+          : ""
+      }
       <div class="card">
         <div class="card-body">
           ${filtered.length ? filtered.map(voucherRow).join("") : empty("当前筛选条件下没有凭证。")}
@@ -603,13 +611,19 @@
     const orders = (snapshot.discountOrders || []).filter((o) =>
       role === ROLE.BANK ? String(o.bank).toLowerCase() === me : String(o.holder).toLowerCase() === me
     );
-    const claimable = Number((state.member && state.member.claimableBalance) || 0);
+    const snapshotMember = ((snapshot.members || []).find((m) => String(m.address).toLowerCase() === me)) || null;
+    const claimable = Number(
+      (state.member && state.member.claimableBalance) || (snapshotMember && snapshotMember.claimableBalance) || 0
+    );
     const roleKpis = [];
     if (role === ROLE.BANK) {
       const bankPositions = held.filter((v) => v.status === 1);
       const exposure = bankPositions.reduce((sum, v) => sum + Number(v.amount), 0);
       roleKpis.push(kpi("贴现持仓", `${bankPositions.length} 张`, `在险敞口 ${ccy(exposure)}`));
-      roleKpis.push(kpi("累计贴息收入", ccy(stats.discountFee || 0), `累计买入 ${ccy(stats.discounted || 0)}`));
+      const bank = (snapshot.bankMetrics && snapshot.bankMetrics[me]) || { count: 0, discounted: 0, discountFee: 0 };
+      roleKpis.push(
+        kpi("本行累计贴息", ccy(bank.discountFee), `本行贴现 ${bank.count} 笔 / ${ccy(bank.discounted)} CCY（含未到期预扣贴息）`)
+      );
       roleKpis.push(kpi("待执行贴现申请", `${orders.filter((o) => o.state === "pending").length} 笔`, `按订单定价，不能自行发起`));
     } else if (role === ROLE.CORE) {
       const depAccounts = (window.CHAINHUB_DEPLOYMENT && window.CHAINHUB_DEPLOYMENT.accounts) || [];
@@ -679,24 +693,26 @@
     if (!snapshot) return renderOffline();
     const members = snapshot.members || [];
     const governor = snapshot.governor || { threshold: 0, delay: 0, signers: [], proposalCount: 0 };
-    const admin = isRole(ROLE.ADMIN);
-    const risk = isRole(ROLE.RISK);
+    const canManage = Boolean(state.account && state.member && state.member.canManageMembers);
+    const canFreeze = Boolean(state.account && state.member && state.member.canFreeze);
     const signer = state.account && governor.signers.some((item) => String(item.address).toLowerCase() === String(state.account).toLowerCase());
     const proposals = (state.governorChain && state.governorChain.proposals) || [];
 
     const rows = members
       .map((member) => {
         const actions = [];
-        if (admin) {
+        if (canManage) {
           actions.push(
             `<button class="btn btn-ghost btn-sm" data-act="member-kyc" data-address="${member.address}" data-value="${member.kyc ? "false" : "true"}">${member.kyc ? "取消 KYC" : "通过 KYC"}</button>`
           );
         }
-        if (admin && member.frozen) {
-          actions.push(
-            `<button class="btn btn-ghost btn-sm" data-act="member-unfreeze" data-address="${member.address}">解冻</button>`
-          );
-        } else if (member.canFreeze && !member.frozen) {
+        if (member.frozen) {
+          if (canFreeze) {
+            actions.push(
+              `<button class="btn btn-ghost btn-sm" data-act="member-unfreeze" data-address="${member.address}">解冻</button>`
+            );
+          }
+        } else if (canFreeze) {
           actions.push(
             `<button class="btn btn-ghost btn-sm" data-act="member-freeze" data-address="${member.address}">冻结</button>`
           );
@@ -756,8 +772,8 @@
     return `
       ${pageHead(
         "联盟治理",
-        "成员准入与风控参数变更不靠单人拍板：2/3 多签 + 审批达标后起算的时间锁，提案与执行全部在链上留痕。",
-        admin ? `<button class="btn btn-primary btn-sm" data-act="open-account">＋ 开立成员</button>` : ""
+        "风控参数变更不靠单人拍板：2/3 多签 + 审批达标后起算的时间锁，提案与执行全部在链上留痕；成员准入、KYC 与解冻目前仍由管理员紧急权限执行。",
+        canManage ? `<button class="btn btn-primary btn-sm" data-act="open-account">＋ 开立成员</button>` : ""
       )}
       <div class="card">
         <div class="card-head"><h3>联盟成员</h3><span class="kicker">${members.length} 个</span></div>
@@ -1058,7 +1074,7 @@
     if (!voucher) return;
     openModal(`
       <div class="modal-head"><h3>申请贴现 · 凭证 #${voucher.id}</h3><button class="icon-btn" data-act="close-modal">✕</button></div>
-      <p class="hint-box">核心企业 ${esc(voucher.coreLabel)}，剩余期限 ${voucher.daysLeft} 天（按链上时间）。由你发起贴现订单并指定银行、金额与最低实收；订单有效期同样从链上区块时间起算，银行只能按订单执行。最低实收已按当前试算预留 0.5% 余量，避免执行时贴息增加导致成交失败（可手动调整）。</p>
+      <p class="hint-box">核心企业 ${esc(voucher.coreLabel)}，剩余期限 ${voucher.daysLeft} 天（按链上时间）。请从下方<strong>选择一家银行</strong>并填写金额与最低实收：提交后<strong>只生成 1 笔指定该银行的贴现订单</strong>，不会给其他银行自动生成订单，其他银行也看不到、无权执行；订单有效期从链上区块时间起算。最低实收已按当前试算预留 0.5% 余量，避免执行时贴息增加导致成交失败（可手动调整）。</p>
       <div class="form-grid">
         <label class="field"><span>指定银行</span><select id="dfBank">${bankOptions()}</select></label>
         <label class="field"><span>贴现金额（CCY）</span><input id="dfAmount" type="number" min="0.01" step="0.01" max="${voucher.amount}" value="${voucher.amount}" data-id="${voucher.id}" /></label>

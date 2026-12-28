@@ -9,6 +9,7 @@
     "test:security": "node scripts/security-probes.js",
     "test:api": "node scripts/api-test.js",
     "test:smoke": "node scripts/smoke-test.js",
+    "claim:e2e": "node scripts/claim-e2e.js",
     "chain": "hardhat node",
     "deploy": "hardhat run scripts/deploy.js --network localhost",
     "seed": "hardhat run scripts/seed.js --network localhost",

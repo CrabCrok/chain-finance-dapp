@@ -4,7 +4,7 @@
   "network": "localhost",
   "chainId": 31337,
   "rpcUrl": "http://127.0.0.1:8545",
-  "deployedAt": "2026-12-28T02:58:11.037Z",
+  "deployedAt": "2026-12-28T03:46:57.713Z",
   "deployedBlock": 32,
   "contracts": {
     "registry": "0x5FbDB2315678afecb367f032d93F642f64180aa3",

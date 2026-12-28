@@ -215,14 +215,24 @@
 
     async refreshAccount() {
       if (!this.registry || !this.token || !this.account) return;
-      const member = await this.registry.memberOf(this.account);
+      const [member, balance, claimable, canFreeze, canManageMembers] = await Promise.all([
+        this.registry.memberOf(this.account),
+        this.token.balanceOf(this.account),
+        this.hub ? this.hub.claimableBalance(this.account) : Promise.resolve(0n),
+        this.registry.canFreeze(this.account),
+        this.registry.canManageMembers(this.account),
+      ]);
       this.member = {
         role: Number(member[0]),
         kyc: member[1],
         frozen: member[2],
         openedAt: Number(member[3]) * 1000,
+        claimableBalance: Number(ethers.formatEther(claimable)),
+        claimableBalanceWei: claimable.toString(),
+        canFreeze,
+        canManageMembers,
       };
-      this.balance = Number(ethers.formatEther(await this.token.balanceOf(this.account)));
+      this.balance = Number(ethers.formatEther(balance));
     },
 
     // ------------------------------------------------------------ 签名方式

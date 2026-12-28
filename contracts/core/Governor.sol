@@ -40,6 +40,7 @@ contract Governor {
     event Proposed(uint256 indexed proposalId, address indexed proposer, address indexed target, uint64 eta);
     event Approved(uint256 indexed proposalId, address indexed signer, uint256 approvals);
     event Queued(uint256 indexed proposalId, uint64 readyAt);
+    event Dequeued(uint256 indexed proposalId);
     event Executed(uint256 indexed proposalId, address indexed target, bytes result);
     event Cancelled(uint256 indexed proposalId, address indexed by);
     event ApprovalsInvalidated(uint256 indexed proposalId, address indexed signer);
@@ -151,6 +152,7 @@ contract Governor {
         isSigner[signer] = true;
         _signers.push(signer);
         emit SignerAdded(signer);
+        _reconcileQueuedProposals(threshold);
     }
 
     function removeSigner(address signer) external {
@@ -198,6 +200,7 @@ contract Governor {
         if (newThreshold == 0 || newThreshold > _signers.length) revert InvalidInput();
         threshold = newThreshold;
         emit ThresholdUpdated(newThreshold);
+        _reconcileQueuedProposals(threshold);
     }
 
     function _removeSignerInternal(address signer) internal {
@@ -231,6 +234,7 @@ contract Governor {
                 proposal.queued = false;
                 proposal.readyAt = 0;
                 proposal.eta = 0;
+                emit Dequeued(id);
             }
         }
     }

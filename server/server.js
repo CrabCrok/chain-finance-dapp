@@ -168,6 +168,19 @@ async function handleApi(req, res, pathname, searchParams) {
     return;
   }
 
+  // 全量分页查询：快照只展示最近 300 条，完整数据按页从链上固定区块读取
+  if ((pathname === "/api/vouchers" || pathname === "/api/discount-orders") && req.method === "GET") {
+    try {
+      const page = Math.max(1, Number(searchParams.get("page") || 1) || 1);
+      const pageSize = Math.min(300, Math.max(1, Number(searchParams.get("pageSize") || 50) || 50));
+      const kind = pathname === "/api/vouchers" ? "vouchers" : "orders";
+      sendJson(res, 200, await index.pageItems(kind, page, pageSize));
+    } catch (error) {
+      sendJson(res, 503, { error: `分页查询失败：${error.message}` });
+    }
+    return;
+  }
+
   // 交易回执后由前端主动调用：立即补块并返回最新快照，无需等下一个轮询周期
   if (pathname === "/api/index/refresh" && req.method === "POST") {
     try {
