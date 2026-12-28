@@ -146,6 +146,45 @@
 
       <section class="g-section">
         <div class="g-sec-head">
+          <span class="g-kicker">PERFORMANCE</span>
+          <h2>响应速度：遇到过的「慢」与解决方法</h2>
+          <p>把一次点击的等待拆成三段：<strong>链上确认</strong>、<strong>钱包确认</strong>、<strong>页面索引可见</strong>。下面按排查顺序记录每次卡顿的真实原因、改法与实测结果，课堂演示时可以直接对照说明「慢的从来不是链」。</p>
+        </div>
+        <div class="g-table-wrap">
+          <table class="g-table">
+            <thead>
+              <tr><th>遇到的慢</th><th>定位到的原因</th><th>解决办法</th><th>实测效果</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>交易已上链，但列表/事件要等约 3 秒才更新</td>
+                <td>聚合服务索引器默认每 4 秒轮询一次链，页面只能等下一轮</td>
+                <td>交易拿到回执后，前端立即调用 <code>POST /api/index/refresh</code>，索引器马上补块并返回最新快照；4 秒轮询保留为兜底，不依赖 WebSocket</td>
+                <td>索引可见延迟从约 <strong>3,052 ms → 145 ms</strong></td>
+              </tr>
+              <tr>
+                <td>点「确认」后 MetaMask 面板持续转圈</td>
+                <td>扩展自己估算 gas、查费率、查 nonce，并做远程交易模拟与安全检查，网页无法控制这部分</td>
+                <td>页面定时刷新直连本地 RPC，不经钱包；<code>eth_estimateGas</code> / <code>eth_gasPrice</code> / <code>eth_getTransactionCount</code> 直连节点并行取好，<code>eth_sendTransaction</code> 带全字段一次发出；回执也直连节点每 100 ms 轮询；弹窗打开期间每 20 s 预热钱包</td>
+                <td>钱包 RPC 从多次降到 <strong>1 次</strong>；确认面板的「网络费」立即显示</td>
+              </tr>
+              <tr>
+                <td>即使用了全字段，扩展确认仍需几秒</td>
+                <td>MetaMask 的安全模拟依赖扩展自身远程服务，属于浏览器钱包流程而非链上耗时</td>
+                <td>新增「⚡ 本地签名」快速模式：演示模式下用该账户的 Hardhat 测试私钥在页面内签名后直接 <code>eth_sendRawTransaction</code>；顶栏可随时切回「🦊 钱包确认」演示真实钱包交互，非演示账户自动回落钱包确认</td>
+                <td>点击到上链约 <strong>47 ms</strong>；同交易、同地址、同权限</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="g-note">
+          <p><strong>延迟基准（<code>npm run bench</code>，本地链 8545 + 服务 8787）：</strong>读 <code>eth_blockNumber</code> 平均 1.6 ms ｜ 合约 <code>hub.stats()</code> 平均 15.9 ms ｜ REST <code>/api/snapshot</code> 平均 1.5 ms ｜ 写结算币转账 105 ms ｜ 写枢纽确权 92 ms ｜ 回执后主动刷新索引 145 ms。</p>
+        </div>
+        <div class="g-expect">怎么演示对比：连接钱包后，在顶栏切到 <code>⚡ 本地签名</code> 做一次拆分或贴现，再切到 <code>🦊 钱包确认</code> 做同样操作，对比点击到上链的时间。结论是：读全走链下索引、毫秒级；本地链写回执百毫秒级；真正的等待来自索引轮询与浏览器钱包扩展，这两处已经分别优化。即使在公链上写回执是秒级到分钟级，应收账款确权也是低频高值业务，要的是不可抵赖与可追溯，不是毫秒级。</div>
+      </section>
+
+      <section class="g-section">
+        <div class="g-sec-head">
           <span class="g-kicker">WATCHER</span>
           <h2>终端区块观察器与区块高度</h2>
           <p>启动后，黑色终端窗口会实时打印每个新区块，并把交易解码成「谁 · 做了什么 · 细节」。看懂区块号，才能看懂这条链从哪里来。</p>
