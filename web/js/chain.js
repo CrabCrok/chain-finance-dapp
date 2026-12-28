@@ -7,9 +7,11 @@
  * 性能设计：
  *   - 读路径（余额、身份、治理提案、贴现试算）直连本地 RPC，不经过 MetaMask，
  *     页面每 5 秒的定时刷新不会占用钱包后台，点击「确认」时弹窗更快；
- *   - 写路径不走 ethers 的 JsonRpcSigner（它会先查块高、串行估算、确认后每 4 秒才轮询回执），
- *     改为 eth_estimateGas + eth_sendTransaction 两个 RPC，回执用 150ms 轮询；
- *   - 打开操作弹窗时预热一次钱包后台（eth_chainId），避免点击确认时才唤醒扩展。
+ *   - 写路径不走 ethers 的 JsonRpcSigner（它会先查块高、串行估算、确认后每 4 秒才轮询回执）：
+ *     预检 gas、gasPrice、nonce 全部直连节点并行取好，MetaMask 只收到 1 次 eth_sendTransaction，
+ *     且字段给全，弹窗不用再自己估算/查费率；回执直连节点每 100ms 轮询；
+ *   - 打开操作弹窗时预热钱包后台（eth_chainId），弹窗打开期间每 20 秒续一次，
+ *     避免用户思考超过 30 秒后扩展后台休眠、点击确认时还要再唤醒。
  */
 (function () {
   const util = window.APP_UTIL;
@@ -58,6 +60,33 @@
       }
     }
     return (error && (error.shortMessage || error.reason || error.message)) || "交易失败";
+  }
+
+  /**
+   * 直连本地节点发 JSON-RPC。
+   * 预检（estimateGas）、取费率/序号、等回执都走这里，不占用 MetaMask 的后台队列。
+   */
+  async function rpcDirect(url, method, params = []) {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: Date.now(), method, params }),
+    });
+    if (!response.ok) throw new Error(`RPC 节点返回 HTTP ${response.status}`);
+    const payload = await response.json();
+    if (payload.error) {
+      const raw = payload.error.data;
+      const revert = typeof raw === "string" ? raw : (raw && raw.data) || null;
+      const error = new Error(payload.error.message || "RPC 调用失败");
+      error.code = payload.error.code;
+      error.data = revert;
+      throw error;
+    }
+    return payload.result;
+  }
+
+  function toHex(value) {
+    return `0x${BigInt(value).toString(16)}`;
   }
 
   const Chain = {
@@ -172,10 +201,11 @@
     },
 
     /**
-     * 写交易：直接走 MetaMask 的两个 RPC。
-     *   1) eth_estimateGas 预检（能解析出合约自定义错误名，避免签一笔注定失败的交易）；
-     *   2) eth_sendTransaction 弹出钱包确认（带上 gas，MetaMask 不必再自己估算）。
-     * 回执按 150ms 轮询，本地链出块即时，通常第一次就能拿到。
+     * 写交易：点击到钱包弹窗只做 1 次 RPC，其余全部直连节点预计算好。
+     *   1) 直连节点并行取 gas 预检、gasPrice、nonce（若预检 revert，直接解析出合约错误名，不弹钱包）；
+     *   2) eth_sendTransaction 时把 gas / gasPrice / nonce 一起给全，
+     *      MetaMask 不用再自己估算、查费率、查序号，弹窗里的网络费能立刻显示；
+     *   3) 回执直连节点每 100ms 轮询，不再经由 MetaMask（避免确认面板收起时请求被卡住）。
      */
     async sendTx(contractKey, method, args) {
       if (!this.hasWallet() || !this.account) throw new Error("请先连接钱包");
@@ -183,15 +213,29 @@
       const to = this.deployment.contracts[contractKey];
       if (!contract || !to) throw new Error("合约尚未部署，请刷新页面重试");
       const data = contract.interface.encodeFunctionData(method, args);
-      const tx = { from: this.account, to, data };
+      const baseTx = { from: this.account, to, data, value: "0x0" };
+      const rpcUrl = this.deployment.rpcUrl || window.APP_CONFIG.demoNetwork.rpcUrl;
       const contracts = [this.hub, this.token, this.registry, this.governor];
 
+      let estimateHex;
+      let gasPriceHex;
+      let nonceHex;
       try {
-        const estimateHex = await window.ethereum.request({ method: "eth_estimateGas", params: [tx] });
-        tx.gas = `0x${((BigInt(estimateHex) * 12n) / 10n).toString(16)}`;
+        [estimateHex, gasPriceHex, nonceHex] = await Promise.all([
+          rpcDirect(rpcUrl, "eth_estimateGas", [baseTx]),
+          rpcDirect(rpcUrl, "eth_gasPrice", []),
+          rpcDirect(rpcUrl, "eth_getTransactionCount", [this.account, "pending"]),
+        ]);
       } catch (error) {
         throw new Error(decodeError(error, contracts));
       }
+
+      const tx = {
+        ...baseTx,
+        gas: toHex((BigInt(estimateHex) * 12n) / 10n + 2000n),
+        gasPrice: gasPriceHex,
+        nonce: nonceHex,
+      };
 
       let hash;
       try {
@@ -200,13 +244,18 @@
         throw new Error(decodeError(error, contracts));
       }
 
-      for (let i = 0; i < 160; i++) {
-        const receipt = await window.ethereum.request({ method: "eth_getTransactionReceipt", params: [hash] });
-        if (receipt) {
-          if (receipt.status === "0x0") throw new Error("交易已上链但执行失败（revert）");
-          return receipt;
+      for (let i = 0; i < 200; i++) {
+        try {
+          const receipt = await rpcDirect(rpcUrl, "eth_getTransactionReceipt", [hash]);
+          if (receipt) {
+            if (receipt.status === "0x0") throw new Error("交易已上链但执行失败（revert）");
+            return receipt;
+          }
+        } catch (error) {
+          if (String(error.message || "").includes("执行失败")) throw error;
+          // 单次读取失败忽略，继续轮询
         }
-        await new Promise((resolve) => setTimeout(resolve, 150));
+        await new Promise((resolve) => setTimeout(resolve, 100));
       }
       throw new Error("等待交易回执超时，请刷新页面查看");
     },

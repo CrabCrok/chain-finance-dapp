@@ -132,7 +132,7 @@ npm run test:smoke     # 浏览器冒烟（8 页截图 + console 报错检查）
 - 接口回归：**10/10**
 - 浏览器冒烟：**8 个页面 0 条 console 报错**
 - 延迟基准：REST 快照 1.5 ms ｜ 本地链写回执 92–105 ms ｜ 索引可见 3.05 s（等轮询）→ 145 ms（回执后主动刷新）
-- 钱包写路径：读轮询直连本地 RPC（不经过 MetaMask）；点击确认后只做 1 次 `eth_estimateGas` 预检 + 1 次 `eth_sendTransaction`，回执 150 ms 轮询（不再用 ethers 默认的 4 s 轮询）
+- 钱包写路径：读轮询直连本地 RPC（不经过 MetaMask）；gas 预检、gasPrice、nonce 全部直连节点并行取好，MetaMask 只收到 1 次带全字段的 `eth_sendTransaction`；回执直连节点每 100 ms 轮询（不再用 ethers 默认的 4 s 轮询）
 - 对抗演示：中心化 4 类篡改「成功且无痕」；链上 7 类越权/非法操作全部被拒
 
 ---

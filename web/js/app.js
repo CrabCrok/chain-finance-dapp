@@ -802,15 +802,32 @@
   }
 
   // ------------------------------------------------------------------ 弹窗
+  let warmupTimer = null;
+
+  function stopWarmup() {
+    if (warmupTimer) {
+      clearInterval(warmupTimer);
+      warmupTimer = null;
+    }
+  }
+
   function openModal(html) {
     const root = $("modalRoot");
     $("modalBox").innerHTML = html;
     root.classList.remove("hidden");
-    // 打开弹窗时顺手预热钱包后台，等用户点「确认」时 MetaMask 已经是唤醒状态
-    if (window.Chain && window.Chain.warmup) window.Chain.warmup();
+    // 打开弹窗时预热钱包后台；弹窗开着时每 20 秒续一次，避免用户停留超过 30 秒后扩展后台休眠
+    if (window.Chain && window.Chain.warmup) {
+      window.Chain.warmup();
+      stopWarmup();
+      warmupTimer = setInterval(() => {
+        if (root.classList.contains("hidden")) return stopWarmup();
+        window.Chain.warmup();
+      }, 20000);
+    }
   }
 
   function closeModal() {
+    stopWarmup();
     $("modalRoot").classList.add("hidden");
     $("modalBox").innerHTML = "";
   }
@@ -1021,10 +1038,21 @@
   async function runAction(fn, successText) {
     if (state.busy) return;
     state.busy = true;
+    // 立刻给出反馈：按钮变成「等待钱包确认…」，避免用户以为点击没生效而重复点
+    const button = document.querySelector(".modal:not(.hidden) .btn-primary");
+    const originalText = button ? button.textContent : "";
+    if (button) {
+      button.disabled = true;
+      button.textContent = "等待钱包确认…";
+    }
     try {
       await fn();
     } catch (error) {
       state.busy = false;
+      if (button) {
+        button.disabled = false;
+        button.textContent = originalText;
+      }
       toast(error.message, "error");
       return;
     }
