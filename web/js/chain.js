@@ -359,6 +359,18 @@
       }
     },
 
+    /** 读取链上最新区块时间（秒），保证 deadline 等参数与合约 block.timestamp 同基准 */
+    async chainTimestamp() {
+      const url = (this.deployment && this.deployment.rpcUrl) || window.APP_CONFIG.demoNetwork.rpcUrl;
+      try {
+        const block = await rpcDirect(url, "eth_getBlockByNumber", ["latest", false]);
+        if (block && block.timestamp) return Number(BigInt(block.timestamp));
+      } catch {
+        // 节点不可达时回退主机时间
+      }
+      return Math.floor(Date.now() / 1000);
+    },
+
     // ------------------------------------------------------------ 写操作
     confirmReceivable(supplier, amountCcy, maturityMs, tradeHash) {
       const hash = ethers.id(tradeHash || `trade-${Date.now()}`);
@@ -378,7 +390,8 @@
       const voucher = await this.hub.voucherOf(voucherId);
       const amount = ethers.parseEther(String(amountCcy));
       const minProceeds = ethers.parseEther(String(minProceedsCcy || "0"));
-      const deadline = BigInt(Math.floor(Date.now() / 1000) + Number(deadlineDays) * 86400);
+      const nowSec = await this.chainTimestamp();
+      const deadline = BigInt(nowSec + Number(deadlineDays) * 86400);
       return this.sendTx("hub", "requestDiscount", [voucherId, bank, amount, minProceeds, deadline]);
     },
     cancelDiscountRequest(orderId) {

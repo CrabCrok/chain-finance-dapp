@@ -1018,7 +1018,7 @@
   }
 
   function localDate(offsetDays) {
-    const date = new Date(Date.now() + offsetDays * 86400000);
+    const date = new Date(chainNow() + offsetDays * 86400000);
     const pad = (value) => String(value).padStart(2, "0");
     return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
   }
@@ -1058,7 +1058,7 @@
     if (!voucher) return;
     openModal(`
       <div class="modal-head"><h3>申请贴现 · 凭证 #${voucher.id}</h3><button class="icon-btn" data-act="close-modal">✕</button></div>
-      <p class="hint-box">核心企业 ${esc(voucher.coreLabel)}，剩余期限 ${voucher.daysLeft} 天。由你发起贴现订单并指定银行、金额与最低实收；银行只能按订单执行，未经持有人授权不能自行贴现。</p>
+      <p class="hint-box">核心企业 ${esc(voucher.coreLabel)}，剩余期限 ${voucher.daysLeft} 天（按链上时间）。由你发起贴现订单并指定银行、金额与最低实收；订单有效期同样从链上区块时间起算，银行只能按订单执行。最低实收已按当前试算预留 0.5% 余量，避免执行时贴息增加导致成交失败（可手动调整）。</p>
       <div class="form-grid">
         <label class="field"><span>指定银行</span><select id="dfBank">${bankOptions()}</select></label>
         <label class="field"><span>贴现金额（CCY）</span><input id="dfAmount" type="number" min="0.01" step="0.01" max="${voucher.amount}" value="${voucher.amount}" data-id="${voucher.id}" /></label>
@@ -1085,7 +1085,7 @@
       const preview = await window.Chain.previewDiscount(voucher.coreEnterprise, amount, voucher.maturity);
       target.innerHTML = `扣息 <strong>${ccy(preview.fee)}</strong>，当前实付 <strong>${ccy(preview.proceeds)}</strong>`;
       if (minInput && minInput.dataset.auto === "1") {
-        minInput.value = String(Number(preview.proceeds.toFixed(2)));
+        minInput.value = String(Number((preview.proceeds * 0.995).toFixed(2)));
       }
     } catch {
       target.textContent = "试算失败";
